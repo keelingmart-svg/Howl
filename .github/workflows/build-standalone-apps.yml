@@ -1,0 +1,87 @@
+name: Build Standalone Apps (Android APK & Windows 11 EXE)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build-windows-exe:
+    name: Build Windows 11 Desktop EXE
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Build Howl frontend & embedded server
+        run: |
+          npm run build
+          npm run build:server
+
+      - name: Install Electron & electron-builder
+        run: npm install --no-save electron electron-builder
+
+      - name: Package Windows 11 Installer & Portable EXE
+        run: npx electron-builder --win --config electron-builder.yml
+
+      - name: Upload Windows 11 EXE Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Howl-Windows11-EXE
+          path: release/*.exe
+
+  build-android-apk:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Setup Java 21 for Android Gradle
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install dependencies & build frontend
+        run: |
+          npm install
+          npm run build
+
+      - name: Initialize & sync Capacitor Android project
+        run: |
+          npm install --no-save @capacitor/core @capacitor/cli @capacitor/android
+          npx cap add android
+          node scripts/configure-android.mjs
+          npx cap sync android
+
+      - name: Compile Android APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Prepare Howl-Android.apk artifact
+        run: |
+          mkdir -p release
+          cp android/app/build/outputs/apk/debug/app-debug.apk release/Howl-Android.apk
+
+      - name: Upload Android APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Howl-Android-APK
+          path: release/Howl-Android.apk

@@ -1,0 +1,629 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@font-face {
+  font-family: "Aurebesh";
+  src: url("/fonts/AurebeshAF-Canon.otf") format("opentype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@theme inline {
+  --font-display: var(--font-display-active);
+  --font-sans: var(--font-sans-active);
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-canvas: var(--bg-canvas);
+  --color-surface: var(--bg-surface);
+  --color-surface-glass: var(--bg-surface-glass);
+  --color-subtle: var(--bg-subtle);
+  --color-edge: var(--border-edge);
+  --color-ink: var(--text-ink);
+  --color-muted: var(--text-muted);
+
+  --color-accent: var(--color-accent-base);
+  --color-accent-hover: var(--color-accent-strong);
+  --color-accent-soft: var(--color-accent-tint);
+  --color-on-accent: var(--color-accent-fg);
+  --color-accent-ink: var(--color-accent-text);
+
+  --color-bubble-out: var(--bg-bubble-out);
+  --color-on-bubble-out: var(--fg-bubble-out);
+  --color-bubble-in: var(--bg-bubble-in);
+
+  --color-warn: var(--color-warn-base);
+  --color-warn-soft: var(--color-warn-tint);
+  --color-warn-edge: var(--color-warn-border);
+  --color-warn-ink: var(--color-warn-text);
+
+  --color-danger: var(--color-danger-base);
+  --color-danger-ink: var(--color-danger-text);
+
+  --color-bezel: var(--bg-bezel);
+  --color-bezel-edge: var(--border-bezel);
+}
+
+/* ============================================================================
+   PRESET 1: MIDNIGHT FOREST (Light & Dark Default)
+   ============================================================================ */
+:root,
+html[data-theme="midnight-forest"] {
+  --font-display-active: "Fraunces", Georgia, serif;
+  --font-sans-active: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --display-tracking: -0.015em;
+  --radius-card: 1rem;
+  --radius-control: 0.75rem;
+  --radius-bubble: 1rem;
+
+  --bg-canvas: #FAF8F5;
+  --bg-surface: #FFFFFF;
+  --bg-surface-glass: rgba(255, 255, 255, 0.92);
+  --bg-subtle: #F2EFE9;
+  --border-edge: #E6E0D6;
+  --text-ink: #231F1D;
+  --text-muted: #6E655E;
+
+  --color-accent-base: #2D5A47;
+  --color-accent-strong: #224536;
+  --color-accent-tint: #E9F2EE;
+  --color-accent-fg: #FAF8F5;
+  --color-accent-text: #255240;
+
+  --bg-bubble-out: #2D5A47;
+  --fg-bubble-out: #FAF8F5;
+  --bg-bubble-in: #F2EFE9;
+
+  --color-warn-base: #B4691E;
+  --color-warn-tint: #FDF4E7;
+  --color-warn-border: #E6C596;
+  --color-warn-text: #8C4D10;
+
+  --color-danger-base: #8F423B;
+  --color-danger-text: #8F423B;
+
+  --bg-bezel: #F2EFE9;
+  --border-bezel: #E6E0D6;
+  --phosphor-glow: transparent;
+  --bracket-color: transparent;
+
+  --scrollbar-thumb: #D4CDC2;
+  --scrollbar-thumb-hover: #B9B0A2;
+}
+
+html[data-theme="midnight-forest"].dark,
+:root.dark {
+  --bg-canvas: #0E1311;
+  --bg-surface: #151D1A;
+  --bg-surface-glass: rgba(21, 29, 26, 0.92);
+  --bg-subtle: #1C2722;
+  --border-edge: #273730;
+  --text-ink: #EDF3EF;
+  --text-muted: #96AA9F;
+
+  --color-accent-base: #267A5B;
+  --color-accent-strong: #1F664C;
+  --color-accent-tint: #173329;
+  --color-accent-fg: #F4FAF7;
+  --color-accent-text: #5EC79D;
+
+  --bg-bubble-out: #1E6349;
+  --fg-bubble-out: #F2FAF6;
+  --bg-bubble-in: #1C2722;
+
+  --color-warn-base: #C78029;
+  --color-warn-tint: #2A2013;
+  --color-warn-border: #553F1F;
+  --color-warn-text: #F0BE73;
+
+  --color-danger-base: #C4534B;
+  --color-danger-text: #F08B83;
+
+  --bg-bezel: #0A0E0C;
+  --border-bezel: #22302A;
+
+  --scrollbar-thumb: #2D3F37;
+  --scrollbar-thumb-hover: #3F574D;
+}
+
+/* ============================================================================
+   PRESET 2: DATAPAD (Inspired by The Datapad Project)
+   Base geometry + 4 Color Palettes (Rebel, Imperial, Mandalorian, Jedi)
+   ============================================================================ */
+html[data-theme="datapad"] {
+  --font-display-active: "MTEurostyle", "Eurostile", "EuroStyle", "EuroStyle Normal", "Michroma", "Chakra Petch", sans-serif;
+  --font-sans-active: "MTEurostyle", "Eurostile", "EuroStyle", "Chakra Petch", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  --display-tracking: 0.04em;
+  --radius-card: 0.375rem;
+  --radius-control: 0.35rem;
+  --radius-bubble: 0.45rem;
+  --aurebesh-color: #B25E09;
+  --aurebesh-glow: 0 0 6px rgba(178, 94, 9, 0.22);
+}
+
+html[data-theme="datapad"].dark {
+  --aurebesh-color: #F5A623;
+  --aurebesh-glow: 0 0 10px rgba(245, 166, 35, 0.48), 0 0 2px rgba(245, 166, 35, 0.72);
+}
+
+html[data-theme="datapad"][data-aurebesh-color="faction"] {
+  --aurebesh-color: var(--color-accent-text);
+  --aurebesh-glow: 0 0 8px var(--phosphor-glow);
+}
+
+html[data-theme="datapad"][data-aurebesh-color="faction"].dark {
+  --aurebesh-color: var(--color-accent-text);
+  --aurebesh-glow: 0 0 9px var(--bracket-color);
+}
+
+/* --- Palette: REBEL (Default Datapad) --- */
+html[data-theme="datapad"][data-faction="rebel"],
+html[data-theme="datapad"] {
+  --bg-canvas: #EDF2F5;
+  --bg-surface: #FFFFFF;
+  --bg-surface-glass: rgba(255, 255, 255, 0.94);
+  --bg-subtle: #E1E8EE;
+  --border-edge: #C3D0DA;
+  --text-ink: #141E26;
+  --text-muted: #506373;
+
+  --color-accent-base: #B56812;
+  --color-accent-strong: #98550B;
+  --color-accent-tint: #FBF1E3;
+  --color-accent-fg: #FFFFFF;
+  --color-accent-text: #9A560B;
+
+  --bg-bubble-out: #1E5C78;
+  --fg-bubble-out: #F4FAFC;
+  --bg-bubble-in: #E1E8EE;
+
+  --color-warn-base: #B56812;
+  --color-warn-tint: #FBF1E3;
+  --color-warn-border: #E5C290;
+  --color-warn-text: #8A4D09;
+
+  --color-danger-base: #A33A34;
+  --color-danger-text: #A33A34;
+
+  --bg-bezel: #DCE4EB;
+  --border-bezel: #B8C7D4;
+  --phosphor-glow: rgba(181, 104, 18, 0.08);
+  --bracket-color: rgba(181, 104, 18, 0.55);
+
+  --scrollbar-thumb: #B6C3CE;
+  --scrollbar-thumb-hover: #94A6B6;
+}
+
+html[data-theme="datapad"][data-faction="rebel"].dark,
+html[data-theme="datapad"].dark {
+  --bg-canvas: #0B0F13;
+  --bg-surface: #121920;
+  --bg-surface-glass: rgba(18, 25, 32, 0.94);
+  --bg-subtle: #1A232C;
+  --border-edge: #2A3846;
+  --text-ink: #EAF0F5;
+  --text-muted: #8FA4B5;
+
+  --color-accent-base: #DF891E;
+  --color-accent-strong: #C57515;
+  --color-accent-tint: #291F12;
+  --color-accent-fg: #0C1014;
+  --color-accent-text: #F2AE4E;
+
+  --bg-bubble-out: #1B526B;
+  --fg-bubble-out: #EEF7FB;
+  --bg-bubble-in: #1A232C;
+
+  --color-warn-base: #DF891E;
+  --color-warn-tint: #2A2013;
+  --color-warn-border: #5E431D;
+  --color-warn-text: #F5C06F;
+
+  --color-danger-base: #C94D46;
+  --color-danger-text: #F28B84;
+
+  --bg-bezel: #070A0D;
+  --border-bezel: #222F3B;
+  --phosphor-glow: rgba(223, 137, 30, 0.12);
+  --bracket-color: rgba(242, 174, 78, 0.65);
+
+  --scrollbar-thumb: #2B3B49;
+  --scrollbar-thumb-hover: #3E5366;
+}
+
+/* --- Faction: IMPERIAL --- */
+html[data-theme="datapad"][data-faction="imperial"] {
+  --bg-canvas: #EFF2F5;
+  --bg-surface: #FFFFFF;
+  --bg-surface-glass: rgba(255, 255, 255, 0.95);
+  --bg-subtle: #E3E7EC;
+  --border-edge: #C4CCD6;
+  --text-ink: #11151A;
+  --text-muted: #525E6B;
+
+  --color-accent-base: #B82929;
+  --color-accent-strong: #991F1F;
+  --color-accent-tint: #FCECEC;
+  --color-accent-fg: #FFFFFF;
+  --color-accent-text: #A52222;
+
+  --bg-bubble-out: #28313D;
+  --fg-bubble-out: #F5F7FA;
+  --bg-bubble-in: #E3E7EC;
+
+  --color-warn-base: #B82929;
+  --color-warn-tint: #FCECEC;
+  --color-warn-border: #E7B2B2;
+  --color-warn-text: #8F1D1D;
+
+  --color-danger-base: #B82929;
+  --color-danger-text: #A52222;
+
+  --bg-bezel: #DDE2E8;
+  --border-bezel: #BAC4CF;
+  --phosphor-glow: rgba(184, 41, 41, 0.07);
+  --bracket-color: rgba(184, 41, 41, 0.55);
+
+  --scrollbar-thumb: #BAC3CE;
+  --scrollbar-thumb-hover: #9AA5B3;
+}
+
+html[data-theme="datapad"][data-faction="imperial"].dark {
+  --bg-canvas: #090B0E;
+  --bg-surface: #12161C;
+  --bg-surface-glass: rgba(18, 22, 28, 0.94);
+  --bg-subtle: #1B212A;
+  --border-edge: #2C3542;
+  --text-ink: #F0F4F8;
+  --text-muted: #93A0B0;
+
+  --color-accent-base: #D13B3B;
+  --color-accent-strong: #B62E2E;
+  --color-accent-tint: #2C1518;
+  --color-accent-fg: #FFF5F5;
+  --color-accent-text: #F27272;
+
+  --bg-bubble-out: #2B3646;
+  --fg-bubble-out: #F3F6FA;
+  --bg-bubble-in: #1B212A;
+
+  --color-warn-base: #D13B3B;
+  --color-warn-tint: #2B1618;
+  --color-warn-border: #632A2E;
+  --color-warn-text: #F48A8A;
+
+  --color-danger-base: #D13B3B;
+  --color-danger-text: #F27272;
+
+  --bg-bezel: #050709;
+  --border-bezel: #232B36;
+  --phosphor-glow: rgba(209, 59, 59, 0.13);
+  --bracket-color: rgba(242, 114, 114, 0.6);
+
+  --scrollbar-thumb: #2D3745;
+  --scrollbar-thumb-hover: #425064;
+}
+
+/* --- Palette: MANDALORIAN --- */
+html[data-theme="datapad"][data-faction="mandalorian"] {
+  --bg-canvas: #EFEFEA;
+  --bg-surface: #FAFBF9;
+  --bg-surface-glass: rgba(250, 251, 249, 0.94);
+  --bg-subtle: #E3E5DF;
+  --border-edge: #C6CBC0;
+  --text-ink: #181D1A;
+  --text-muted: #566159;
+
+  --color-accent-base: #9E6817;
+  --color-accent-strong: #845510;
+  --color-accent-tint: #F7EFE0;
+  --color-accent-fg: #FFFFFF;
+  --color-accent-text: #8A580F;
+
+  --bg-bubble-out: #2A5448;
+  --fg-bubble-out: #F3F8F5;
+  --bg-bubble-in: #E3E5DF;
+
+  --color-warn-base: #9E6817;
+  --color-warn-tint: #F7EFE0;
+  --color-warn-border: #DFC497;
+  --color-warn-text: #7D500D;
+
+  --color-danger-base: #9E3C35;
+  --color-danger-text: #9E3C35;
+
+  --bg-bezel: #DFE2DC;
+  --border-bezel: #BDC3B7;
+  --phosphor-glow: rgba(158, 104, 23, 0.08);
+  --bracket-color: rgba(42, 84, 72, 0.55);
+
+  --scrollbar-thumb: #BFC5B9;
+  --scrollbar-thumb-hover: #9FA898;
+}
+
+html[data-theme="datapad"][data-faction="mandalorian"].dark {
+  --bg-canvas: #0D1110;
+  --bg-surface: #141B19;
+  --bg-surface-glass: rgba(20, 27, 25, 0.94);
+  --bg-subtle: #1D2623;
+  --border-edge: #2E3C37;
+  --text-ink: #ECF1EE;
+  --text-muted: #93A59E;
+
+  --color-accent-base: #CC8F33;
+  --color-accent-strong: #B37B27;
+  --color-accent-tint: #2A2215;
+  --color-accent-fg: #0E1210;
+  --color-accent-text: #E5B263;
+
+  --bg-bubble-out: #28574A;
+  --fg-bubble-out: #EFF7F4;
+  --bg-bubble-in: #1D2623;
+
+  --color-warn-base: #CC8F33;
+  --color-warn-tint: #2A2215;
+  --color-warn-border: #5E4722;
+  --color-warn-text: #ECC079;
+
+  --color-danger-base: #C95149;
+  --color-danger-text: #F08A82;
+
+  --bg-bezel: #080B0A;
+  --border-bezel: #24302C;
+  --phosphor-glow: rgba(124, 163, 146, 0.13);
+  --bracket-color: rgba(229, 178, 99, 0.62);
+
+  --scrollbar-thumb: #30403A;
+  --scrollbar-thumb-hover: #445952;
+}
+
+/* --- Faction: JEDI --- */
+html[data-theme="datapad"][data-faction="jedi"] {
+  --bg-canvas: #EDF3F7;
+  --bg-surface: #FFFFFF;
+  --bg-surface-glass: rgba(255, 255, 255, 0.94);
+  --bg-subtle: #E0EAF1;
+  --border-edge: #C0D2DF;
+  --text-ink: #121E28;
+  --text-muted: #4D6475;
+
+  --color-accent-base: #1A6E8C;
+  --color-accent-strong: #135A73;
+  --color-accent-tint: #E5F4FA;
+  --color-accent-fg: #FFFFFF;
+  --color-accent-text: #145F7A;
+
+  --bg-bubble-out: #1B5472;
+  --fg-bubble-out: #F2F9FC;
+  --bg-bubble-in: #E0EAF1;
+
+  --color-warn-base: #9E721A;
+  --color-warn-tint: #FBF4E3;
+  --color-warn-border: #E2C98E;
+  --color-warn-text: #7D580E;
+
+  --color-danger-base: #9E3C35;
+  --color-danger-text: #9E3C35;
+
+  --bg-bezel: #DCE7EF;
+  --border-bezel: #B7CAD8;
+  --phosphor-glow: rgba(26, 110, 140, 0.08);
+  --bracket-color: rgba(26, 110, 140, 0.55);
+
+  --scrollbar-thumb: #B2C6D4;
+  --scrollbar-thumb-hover: #90ACBF;
+}
+
+html[data-theme="datapad"][data-faction="jedi"].dark {
+  --bg-canvas: #0A0F15;
+  --bg-surface: #111A23;
+  --bg-surface-glass: rgba(17, 26, 35, 0.94);
+  --bg-subtle: #182532;
+  --border-edge: #273B4F;
+  --text-ink: #EAF3F9;
+  --text-muted: #8BA7BD;
+
+  --color-accent-base: #339EC2;
+  --color-accent-strong: #2788A9;
+  --color-accent-tint: #132836;
+  --color-accent-fg: #081218;
+  --color-accent-text: #6CC6E3;
+
+  --bg-bubble-out: #1B5270;
+  --fg-bubble-out: #EEF8FC;
+  --bg-bubble-in: #182532;
+
+  --color-warn-base: #C99D42;
+  --color-warn-tint: #282113;
+  --color-warn-border: #594720;
+  --color-warn-text: #E9C676;
+
+  --color-danger-base: #C95149;
+  --color-danger-text: #F08A82;
+
+  --bg-bezel: #060A0F;
+  --border-bezel: #1F3042;
+  --phosphor-glow: rgba(51, 158, 194, 0.14);
+  --bracket-color: rgba(108, 198, 227, 0.65);
+
+  --scrollbar-thumb: #283D52;
+  --scrollbar-thumb-hover: #3B5773;
+}
+
+/* ============================================================================
+   BASE & DATAPAD HARDWARE PRIMITIVES
+   ============================================================================ */
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    font-family: var(--font-sans);
+    background-color: var(--bg-canvas);
+    color: var(--text-ink);
+  }
+
+  button,
+  [role="button"] {
+    cursor: pointer;
+  }
+}
+
+.font-display {
+  font-family: var(--font-display-active);
+  letter-spacing: var(--display-tracking);
+}
+
+.aurebesh-script {
+  font-family: "Aurebesh", "Michroma", sans-serif;
+  color: var(--aurebesh-color);
+  text-shadow: var(--aurebesh-glow);
+  letter-spacing: 0.08em;
+  line-height: 1.1;
+  font-weight: 400;
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.theme-card {
+  border-radius: var(--radius-card);
+}
+
+.theme-control {
+  border-radius: var(--radius-control);
+}
+
+.theme-bubble {
+  border-radius: var(--radius-bubble);
+}
+
+/* Machined outer datapad casing (active exclusively in Datapad mode) */
+html[data-theme="datapad"] .datapad-chassis {
+  background-color: var(--bg-bezel);
+  padding: 4px;
+}
+
+@media (min-width: 1024px) {
+  html[data-theme="datapad"] .datapad-chassis {
+    padding: 8px;
+  }
+}
+
+/* Recessed phosphor display well */
+html[data-theme="datapad"] .datapad-screen {
+  border: 1px solid var(--border-edge);
+  border-radius: 6px;
+  box-shadow:
+    inset 0 0 30px var(--phosphor-glow),
+    inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+/* Subtle architectural grid texture inside Datapad screens */
+html[data-theme="datapad"] .datapad-grid {
+  background-image:
+    linear-gradient(to right, rgba(143, 163, 179, 0.055) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(143, 163, 179, 0.055) 1px, transparent 1px);
+  background-size: 26px 26px;
+}
+
+html[data-theme="datapad"]:not(.dark) .datapad-grid {
+  background-image:
+    linear-gradient(to right, rgba(21, 30, 38, 0.045) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(21, 30, 38, 0.045) 1px, transparent 1px);
+  background-size: 26px 26px;
+}
+
+/* Chamfered top-right hardware corner on Datapad cards */
+html[data-theme="datapad"] .datapad-panel {
+  clip-path: polygon(0 0, calc(100% - 14px) 0, 100% 14px, 100% 100%, 0 100%);
+}
+
+/* Precision L-shaped corner brackets on recessed Datapad panels */
+html[data-theme="datapad"] .datapad-brackets {
+  position: relative;
+}
+
+html[data-theme="datapad"] .datapad-brackets::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  border-radius: inherit;
+  background:
+    linear-gradient(to right, var(--bracket-color) 2px, transparent 2px) 0 0 / 11px 11px no-repeat,
+    linear-gradient(to bottom, var(--bracket-color) 2px, transparent 2px) 0 0 / 11px 11px no-repeat,
+    linear-gradient(to left, var(--bracket-color) 2px, transparent 2px) 100% 100% / 11px 11px no-repeat,
+    linear-gradient(to top, var(--bracket-color) 2px, transparent 2px) 100% 100% / 11px 11px no-repeat,
+    linear-gradient(to right, var(--bracket-color) 2px, transparent 2px) 0 100% / 11px 11px no-repeat,
+    linear-gradient(to top, var(--bracket-color) 2px, transparent 2px) 0 100% / 11px 11px no-repeat;
+}
+
+/* Toggleable subtle CRT scanlines & phosphor vignette overlay */
+.datapad-crt-overlay {
+  display: none;
+}
+
+html[data-theme="datapad"][data-scanlines="true"] .datapad-crt-overlay {
+  display: block;
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 25;
+  background-image:
+    repeating-linear-gradient(
+      to bottom,
+      rgba(0, 0, 0, 0) 0px,
+      rgba(0, 0, 0, 0) 2px,
+      rgba(0, 0, 0, 0.085) 3px,
+      rgba(0, 0, 0, 0) 4px
+    ),
+    radial-gradient(ellipse at center, transparent 58%, rgba(0, 0, 0, 0.16) 100%);
+}
+
+html[data-theme="datapad"][data-scanlines="true"]:not(.dark) .datapad-crt-overlay {
+  background-image:
+    repeating-linear-gradient(
+      to bottom,
+      rgba(0, 0, 0, 0) 0px,
+      rgba(0, 0, 0, 0) 2px,
+      rgba(15, 25, 35, 0.035) 3px,
+      rgba(0, 0, 0, 0) 4px
+    ),
+    radial-gradient(ellipse at center, transparent 65%, rgba(15, 25, 35, 0.06) 100%);
+}
+
+.pb-safe {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

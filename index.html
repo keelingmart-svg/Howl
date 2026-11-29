@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en" class="dark" data-theme="midnight-forest" data-faction="rebel" data-scanlines="true" data-aurebesh-color="amber">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>Howl — Private Home Family Messenger</title>
+    <meta
+      name="description"
+      content="Private home-network family messenger for Android and Windows 11 with real-time chats, photos, file transfers, self-destructing messages, and local storage cleanup."
+    />
+    <meta property="og:title" content="Howl — Private Home Family Messenger" />
+    <meta
+      property="og:description"
+      content="Private home-network family messenger for Android and Windows 11 with real-time chats, photos, file transfers, self-destructing messages, and local storage cleanup."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#0E1311" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Howl" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@400;500;600;700&family=Fraunces:opsz,wght@9..144,500;9..144,600;9..144,700&family=JetBrains+Mono:wght@400;500&family=Michroma&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var preset = localStorage.getItem('howl_theme_preset');
+          if (preset !== 'midnight-forest' && preset !== 'datapad') preset = 'midnight-forest';
+          var mode = localStorage.getItem('howl_color_mode');
+          if (mode !== 'dark' && mode !== 'light') mode = 'dark';
+          var faction = localStorage.getItem('howl_datapad_faction');
+          if (['rebel', 'imperial', 'mandalorian', 'jedi'].indexOf(faction) === -1) faction = 'rebel';
+          var scanlines = localStorage.getItem('howl_datapad_scanlines');
+          var aurebeshColor = localStorage.getItem('howl_datapad_aurebesh_color');
+          if (aurebeshColor !== 'amber' && aurebeshColor !== 'faction') aurebeshColor = 'amber';
+          var root = document.documentElement;
+          root.dataset.theme = preset;
+          root.dataset.faction = faction;
+          root.dataset.scanlines = scanlines === 'false' ? 'false' : 'true';
+          root.dataset.aurebeshColor = aurebeshColor;
+          root.classList.toggle('dark', mode === 'dark');
+          var colors = {
+            'midnight-forest:dark': '#0E1311',
+            'midnight-forest:light': '#FAF8F5',
+            'datapad:rebel:dark': '#0B0F13',
+            'datapad:rebel:light': '#EDF2F5',
+            'datapad:imperial:dark': '#090B0E',
+            'datapad:imperial:light': '#EFF2F5',
+            'datapad:mandalorian:dark': '#0D1110',
+            'datapad:mandalorian:light': '#EFEFEA',
+            'datapad:jedi:dark': '#0A0F15',
+            'datapad:jedi:light': '#EDF3F7',
+          };
+          var key = preset === 'datapad' ? 'datapad:' + faction + ':' + mode : preset + ':' + mode;
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[key] || '#0E1311');
+        } catch (e) {}
+
+        // Capture native PWA install prompt immediately at page boot before React mounts
+        window.__howlDeferredPrompt = null;
+        window.__howlAppInstalled = false;
+        window.addEventListener('beforeinstallprompt', function (e) {
+          e.preventDefault();
+          window.__howlDeferredPrompt = e;
+          window.dispatchEvent(new CustomEvent('howl:install-prompt-ready'));
+        });
+        window.addEventListener('appinstalled', function () {
+          window.__howlDeferredPrompt = null;
+          window.__howlAppInstalled = true;
+          window.dispatchEvent(new CustomEvent('howl:app-installed'));
+        });
+      })();
+    </script>
+  </head>
+  <body class="bg-canvas text-ink antialiased selection:bg-accent/25 selection:text-ink">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

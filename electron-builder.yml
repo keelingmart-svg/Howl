@@ -1,0 +1,31 @@
+appId: com.howl.homemessenger
+productName: Howl
+copyright: Copyright © Howl Family Messenger
+directories:
+  output: release
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - electron/**/*
+  - public/pwa-512x512.png
+  - scripts/**/*
+  - package.json
+asar: true
+win:
+  icon: public/pwa-512x512.png
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Howl
+  artifactName: Howl-Windows11-Setup-${version}.exe
+portable:
+  artifactName: Howl-Windows11-Portable-${version}.exe
