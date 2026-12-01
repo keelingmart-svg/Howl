@@ -458,6 +458,9 @@ html[data-theme="datapad"][data-faction="jedi"].dark {
   body,
   #root {
     height: 100%;
+    margin: 0;
+    overflow: hidden;
+    overscroll-behavior: none;
     font-family: var(--font-sans);
     background-color: var(--bg-canvas);
     color: var(--text-ink);
@@ -467,6 +470,10 @@ html[data-theme="datapad"][data-faction="jedi"].dark {
   [role="button"] {
     cursor: pointer;
   }
+}
+
+.overflow-y-auto {
+  -webkit-overflow-scrolling: touch;
 }
 
 .font-display {
@@ -593,6 +600,10 @@ html[data-theme="datapad"][data-scanlines="true"]:not(.dark) .datapad-crt-overla
       rgba(0, 0, 0, 0) 4px
     ),
     radial-gradient(ellipse at center, transparent 65%, rgba(15, 25, 35, 0.06) 100%);
+}
+
+.pt-safe {
+  padding-top: env(safe-area-inset-top);
 }
 
 .pb-safe {

@@ -44,7 +44,7 @@ export const RoomInfoPanel: React.FC<RoomInfoPanelProps> = ({
   };
 
   return (
-    <aside className="w-full lg:w-80 shrink-0 bg-surface lg:border-l border-edge flex flex-col h-full overflow-y-auto">
+    <aside className="w-full lg:w-80 shrink-0 bg-surface lg:border-l border-edge flex flex-col h-full min-h-0 overflow-hidden">
       <div className="h-14 lg:h-16 px-5 border-b border-edge flex items-center justify-between shrink-0">
         <div className="flex items-center gap-2 min-w-0">
           <h3 className="font-display text-lg font-semibold text-ink truncate">
@@ -62,7 +62,7 @@ export const RoomInfoPanel: React.FC<RoomInfoPanelProps> = ({
         </button>
       </div>
 
-      <div className="p-5 space-y-6">
+      <div className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain p-5 space-y-6">
         <div>
           <p className="text-base font-semibold text-ink">{channel.name}</p>
           <p className="mt-1 text-sm text-muted leading-relaxed">{channel.description}</p>

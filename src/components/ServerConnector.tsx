@@ -118,10 +118,11 @@ export const ServerConnector: React.FC<ServerConnectorProps> = ({
       <form onSubmit={handleConnect} className="space-y-2.5">
         <div className="flex flex-col sm:flex-row gap-2">
           <input
-            type="url"
+            type="text"
             inputMode="url"
             autoCapitalize="none"
             autoCorrect="off"
+            spellCheck={false}
             value={inputUrl}
             onChange={(e) => setInputUrl(e.target.value)}
             placeholder="http://192.168.1.42:3000"

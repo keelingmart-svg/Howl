@@ -222,17 +222,20 @@ export const AppearanceSection: React.FC = () => {
     setDatapadSound,
     playCue,
   } = useTheme();
+  const [showMobileDatapadOptions, setShowMobileDatapadOptions] = React.useState(false);
 
   return (
-    <section className="theme-card datapad-panel datapad-brackets bg-surface border border-edge p-5 sm:p-6 space-y-5">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2.5 flex-wrap">
-            <h3 className="font-display text-xl font-semibold text-ink">Appearance & Theme</h3>
-            <GalacticGlyphs text="INTERFACE" />
+    <section className="theme-card datapad-panel datapad-brackets bg-surface border border-edge p-4 sm:p-6 space-y-4 sm:space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2 flex-wrap">
+            <h3 className="font-display text-lg sm:text-xl font-semibold text-ink">
+              Appearance & Theme
+            </h3>
+            <GalacticGlyphs text="INTERFACE" size="sm" />
           </div>
-          <p className="mt-1 text-sm text-muted">
-            Personalize Howl on this device without changing how it looks for anyone else at home.
+          <p className="mt-0.5 text-xs sm:text-sm text-muted">
+            Personalize Howl on this device only.
           </p>
         </div>
 
@@ -240,7 +243,7 @@ export const AppearanceSection: React.FC = () => {
         <div
           role="group"
           aria-label="Color mode"
-          className="inline-flex items-center p-1 theme-control bg-subtle border border-edge self-start sm:self-auto"
+          className="inline-flex items-center p-1 theme-control bg-subtle border border-edge shrink-0"
         >
           <button
             type="button"
@@ -248,11 +251,11 @@ export const AppearanceSection: React.FC = () => {
               setMode('dark');
               playCue('tap');
             }}
-            className={`min-h-[40px] px-3.5 theme-control text-sm font-medium inline-flex items-center gap-2 transition-colors whitespace-nowrap ${
+            className={`min-h-[38px] px-3 theme-control text-xs sm:text-sm font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
               mode === 'dark' ? 'bg-surface text-ink shadow-xs' : 'text-muted hover:text-ink'
             }`}
           >
-            <Moon className="w-4 h-4" />
+            <Moon className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
             <span>Dark</span>
           </button>
           <button
@@ -261,18 +264,18 @@ export const AppearanceSection: React.FC = () => {
               setMode('light');
               playCue('tap');
             }}
-            className={`min-h-[40px] px-3.5 theme-control text-sm font-medium inline-flex items-center gap-2 transition-colors whitespace-nowrap ${
+            className={`min-h-[38px] px-3 theme-control text-xs sm:text-sm font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
               mode === 'light' ? 'bg-surface text-ink shadow-xs' : 'text-muted hover:text-ink'
             }`}
           >
-            <Sun className="w-4 h-4" />
+            <Sun className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
             <span>Light</span>
           </button>
         </div>
       </div>
 
       {/* Main Theme Preset Cards */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+      <div className="grid grid-cols-2 gap-2.5 sm:gap-4">
         {PRESET_OPTIONS.map((opt) => {
           const active = preset === opt.id;
           const swatches = mode === 'dark' ? opt.darkSwatches : opt.lightSwatches;
@@ -286,38 +289,44 @@ export const AppearanceSection: React.FC = () => {
                   playCue('unlock', true);
                 }
               }}
-              className={`text-left p-4 theme-card border transition-all ${
+              className={`text-left p-3 sm:p-4 theme-card border transition-all flex flex-col justify-between ${
                 active
                   ? 'border-accent bg-accent-soft'
                   : 'border-edge bg-canvas hover:bg-subtle'
               }`}
             >
-              <div className="flex items-start justify-between gap-3">
-                <div className="flex items-center gap-2">
-                  {opt.id === 'midnight-forest' ? (
-                    <Trees className="w-4 h-4 text-accent-ink shrink-0" />
-                  ) : (
-                    <Cpu className="w-4 h-4 text-accent-ink shrink-0" />
+              <div>
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+                    {opt.id === 'midnight-forest' ? (
+                      <Trees className="w-4 h-4 text-accent-ink shrink-0" />
+                    ) : (
+                      <Cpu className="w-4 h-4 text-accent-ink shrink-0" />
+                    )}
+                    <span className="font-display text-sm sm:text-lg font-semibold text-ink truncate">
+                      {opt.name}
+                    </span>
+                  </div>
+
+                  {active && (
+                    <span className="w-5 h-5 sm:w-6 sm:h-6 rounded-full bg-accent text-on-accent flex items-center justify-center shrink-0">
+                      <Check className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
+                    </span>
                   )}
-                  <span className="font-display text-lg font-semibold text-ink">{opt.name}</span>
                 </div>
 
-                {active && (
-                  <span className="w-6 h-6 rounded-full bg-accent text-on-accent flex items-center justify-center shrink-0">
-                    <Check className="w-3.5 h-3.5" />
-                  </span>
-                )}
+                <p className="hidden sm:block mt-1.5 text-xs text-muted leading-relaxed">
+                  {opt.tagline}
+                </p>
               </div>
 
-              <p className="mt-1.5 text-xs text-muted leading-relaxed">{opt.tagline}</p>
-
               {/* Swatch Preview Strip */}
-              <div className="mt-4 flex items-center gap-2">
+              <div className="mt-3 sm:mt-4 flex items-center gap-1.5 sm:gap-2">
                 {swatches.map((hex) => (
                   <span
                     key={hex}
                     style={{backgroundColor: hex}}
-                    className="h-5 flex-1 rounded-md border border-edge"
+                    className="h-4 sm:h-5 flex-1 rounded-md border border-edge"
                   />
                 ))}
               </div>
@@ -328,160 +337,176 @@ export const AppearanceSection: React.FC = () => {
 
       {/* Datapad-only Color Themes & Display Controls */}
       {preset === 'datapad' && (
-        <div className="pt-5 border-t border-edge space-y-5">
-          <div className="flex items-center justify-between gap-3 flex-wrap">
-            <div>
-              <div className="flex items-center gap-2.5 flex-wrap">
-                <h4 className="font-display text-lg font-semibold text-ink">
-                  Datapad Color Themes & Display
+        <div className="pt-4 border-t border-edge space-y-4">
+          <div className="flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h4 className="font-display text-base sm:text-lg font-semibold text-ink">
+                  Datapad Display Options
                 </h4>
-                <GalacticGlyphs text="DISPLAY" />
+                <GalacticGlyphs text="DISPLAY" size="xs" />
               </div>
-              <p className="text-xs text-muted mt-0.5">
+              <p className="text-xs text-muted mt-0.5 hidden sm:block">
                 Pick a Datapad color palette and customize Aurebesh, scanlines, and audio on this
                 device.
               </p>
             </div>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-            {PALETTE_OPTIONS.map((palette) => {
-              const active = datapadFaction === palette.id;
-              const swatches = mode === 'dark' ? palette.darkSwatches : palette.lightSwatches;
-              return (
-                <button
-                  key={palette.id}
-                  type="button"
-                  onClick={() => {
-                    setDatapadFaction(palette.id);
-                    playCue('tap');
-                  }}
-                  className={`text-left p-3.5 theme-control border transition-all ${
-                    active
-                      ? 'border-accent bg-accent-soft'
-                      : 'border-edge bg-canvas hover:bg-subtle'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span
-                        style={{backgroundColor: swatches[2]}}
-                        className="w-3 h-3 rounded-full shrink-0 border border-edge"
-                      />
-                      <span className="font-display text-base font-semibold text-ink truncate">
-                        {palette.name}
-                      </span>
-                    </div>
-                    {active && (
-                      <span className="w-5 h-5 rounded-full bg-accent text-on-accent flex items-center justify-center shrink-0">
-                        <Check className="w-3 h-3" />
-                      </span>
-                    )}
-                  </div>
-                  <p className="mt-1 text-[11px] text-muted leading-relaxed">{palette.tagline}</p>
-                  <div className="mt-3 flex items-center gap-1.5">
-                    {swatches.map((hex) => (
-                      <span
-                        key={hex}
-                        style={{backgroundColor: hex}}
-                        className="h-3.5 flex-1 rounded-xs border border-edge"
-                      />
-                    ))}
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-            <HardwareToggleCard
-              icon={<Sparkles className="w-4 h-4" />}
-              title="Show Aurebesh Script"
-              description="Show authentic Aurebesh beside English headers. Turn off to remove all Aurebesh."
-              checked={datapadGlyphs}
-              onToggle={() => {
-                setDatapadGlyphs(!datapadGlyphs);
+            <button
+              type="button"
+              onClick={() => {
                 playCue('tap');
+                setShowMobileDatapadOptions((prev) => !prev);
               }}
-              action={
-                datapadGlyphs ? (
-                  <div className="space-y-2">
+              className="md:hidden min-h-[38px] px-3 theme-control bg-subtle text-xs font-medium text-ink whitespace-nowrap shrink-0"
+            >
+              {showMobileDatapadOptions ? 'Hide' : 'Customize'}
+            </button>
+          </div>
+
+          <div
+            className={`${showMobileDatapadOptions ? 'block' : 'hidden'} md:block space-y-4`}
+          >
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3">
+              {PALETTE_OPTIONS.map((palette) => {
+                const active = datapadFaction === palette.id;
+                const swatches = mode === 'dark' ? palette.darkSwatches : palette.lightSwatches;
+                return (
+                  <button
+                    key={palette.id}
+                    type="button"
+                    onClick={() => {
+                      setDatapadFaction(palette.id);
+                      playCue('tap');
+                    }}
+                    className={`text-left p-3 sm:p-3.5 theme-control border transition-all ${
+                      active
+                        ? 'border-accent bg-accent-soft'
+                        : 'border-edge bg-canvas hover:bg-subtle'
+                    }`}
+                  >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-medium text-muted">Aurebesh Tint</span>
-                      <GalacticGlyphs text="HOWL" size="sm" />
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span
+                          style={{backgroundColor: swatches[2]}}
+                          className="w-3 h-3 rounded-full shrink-0 border border-edge"
+                        />
+                        <span className="font-display text-sm sm:text-base font-semibold text-ink truncate">
+                          {palette.name}
+                        </span>
+                      </div>
+                      {active && (
+                        <span className="w-5 h-5 rounded-full bg-accent text-on-accent flex items-center justify-center shrink-0">
+                          <Check className="w-3 h-3" />
+                        </span>
+                      )}
                     </div>
-                    <div
-                      role="group"
-                      aria-label="Aurebesh script color"
-                      className="grid grid-cols-2 gap-1 p-1 theme-control bg-subtle border border-edge"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setDatapadAurebeshColor('amber');
-                          playCue('tap');
-                        }}
-                        className={`min-h-[34px] px-2 theme-control text-[11px] font-medium inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
-                          datapadAurebeshColor === 'amber'
-                            ? 'bg-surface text-ink shadow-xs'
-                            : 'text-muted hover:text-ink'
-                        }`}
-                      >
-                        <span className="w-2 h-2 rounded-full bg-[#F5A623] shrink-0" />
-                        <span>Classic Amber</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setDatapadAurebeshColor('faction');
-                          playCue('tap');
-                        }}
-                        className={`min-h-[34px] px-2 theme-control text-[11px] font-medium inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
-                          datapadAurebeshColor === 'faction'
-                            ? 'bg-surface text-ink shadow-xs'
-                            : 'text-muted hover:text-ink'
-                        }`}
-                      >
-                        <span className="w-2 h-2 rounded-full bg-accent shrink-0" />
-                        <span>Match Theme</span>
-                      </button>
+                    <p className="hidden sm:block mt-1 text-[11px] text-muted leading-relaxed">
+                      {palette.tagline}
+                    </p>
+                    <div className="mt-2.5 sm:mt-3 flex items-center gap-1.5">
+                      {swatches.map((hex) => (
+                        <span
+                          key={hex}
+                          style={{backgroundColor: hex}}
+                          className="h-3 sm:h-3.5 flex-1 rounded-xs border border-edge"
+                        />
+                      ))}
                     </div>
-                  </div>
-                ) : undefined
-              }
-            />
+                  </button>
+                );
+              })}
+            </div>
 
-            <HardwareToggleCard
-              icon={<MonitorPlay className="w-4 h-4" />}
-              title="CRT Scanlines & Glow"
-              description="Subtle horizontal scanlines and phosphor screen vignette."
-              checked={datapadScanlines}
-              onToggle={() => {
-                setDatapadScanlines(!datapadScanlines);
-                playCue('tap');
-              }}
-            />
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <HardwareToggleCard
+                icon={<Sparkles className="w-4 h-4" />}
+                title="Show Aurebesh Script"
+                description="Show authentic Aurebesh beside English headers. Turn off to remove all Aurebesh."
+                checked={datapadGlyphs}
+                onToggle={() => {
+                  setDatapadGlyphs(!datapadGlyphs);
+                  playCue('tap');
+                }}
+                action={
+                  datapadGlyphs ? (
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-medium text-muted">Aurebesh Tint</span>
+                        <GalacticGlyphs text="HOWL" size="sm" />
+                      </div>
+                      <div
+                        role="group"
+                        aria-label="Aurebesh script color"
+                        className="grid grid-cols-2 gap-1 p-1 theme-control bg-subtle border border-edge"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDatapadAurebeshColor('amber');
+                            playCue('tap');
+                          }}
+                          className={`min-h-[34px] px-2 theme-control text-[11px] font-medium inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+                            datapadAurebeshColor === 'amber'
+                              ? 'bg-surface text-ink shadow-xs'
+                              : 'text-muted hover:text-ink'
+                          }`}
+                        >
+                          <span className="w-2 h-2 rounded-full bg-[#F5A623] shrink-0" />
+                          <span>Classic Amber</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDatapadAurebeshColor('faction');
+                            playCue('tap');
+                          }}
+                          className={`min-h-[34px] px-2 theme-control text-[11px] font-medium inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+                            datapadAurebeshColor === 'faction'
+                              ? 'bg-surface text-ink shadow-xs'
+                              : 'text-muted hover:text-ink'
+                          }`}
+                        >
+                          <span className="w-2 h-2 rounded-full bg-accent shrink-0" />
+                          <span>Match Theme</span>
+                        </button>
+                      </div>
+                    </div>
+                  ) : undefined
+                }
+              />
 
-            <HardwareToggleCard
-              icon={<Volume2 className="w-4 h-4" />}
-              title="Synthesized Audio"
-              description="Gentle Web Audio chirps for taps, transmits, and holocam."
-              checked={datapadSound}
-              onToggle={() => {
-                const next = !datapadSound;
-                setDatapadSound(next);
-                if (next) playCue('tap', true);
-              }}
-              action={
-                <button
-                  type="button"
-                  onClick={() => playCue('unlock', true)}
-                  className="min-h-[34px] px-3 theme-control bg-subtle hover:bg-edge text-xs font-medium text-ink transition-colors"
-                >
-                  Test Comlink Chirp
-                </button>
-              }
-            />
+              <HardwareToggleCard
+                icon={<MonitorPlay className="w-4 h-4" />}
+                title="CRT Scanlines & Glow"
+                description="Subtle horizontal scanlines and phosphor screen vignette."
+                checked={datapadScanlines}
+                onToggle={() => {
+                  setDatapadScanlines(!datapadScanlines);
+                  playCue('tap');
+                }}
+              />
+
+              <HardwareToggleCard
+                icon={<Volume2 className="w-4 h-4" />}
+                title="Synthesized Audio"
+                description="Gentle Web Audio chirps for taps, transmits, and holocam."
+                checked={datapadSound}
+                onToggle={() => {
+                  const next = !datapadSound;
+                  setDatapadSound(next);
+                  if (next) playCue('tap', true);
+                }}
+                action={
+                  <button
+                    type="button"
+                    onClick={() => playCue('unlock', true)}
+                    className="min-h-[34px] px-3 theme-control bg-subtle hover:bg-edge text-xs font-medium text-ink transition-colors"
+                  >
+                    Test Comlink Chirp
+                  </button>
+                }
+              />
+            </div>
           </div>
         </div>
       )}

@@ -73,8 +73,8 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
             <p className="mt-1 text-xs sm:text-sm text-muted">
               <span className="font-mono-tabular">{filtered.length}</span>{' '}
               {filtered.length === 1 ? 'photo' : 'photos'} ·{' '}
-              <span className="font-mono-tabular">{formatBytes(totalBytes)}</span> stored locally on
-              your home network
+              <span className="font-mono-tabular">{formatBytes(totalBytes)}</span> shared in your
+              household
             </p>
           </div>
 
@@ -116,7 +116,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
         </div>
       </header>
 
-      <div className="flex-1 overflow-y-auto p-5 sm:p-8">
+      <div className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain p-5 sm:p-8">
         {loading ? (
           <div className="py-16 text-center text-sm text-muted">Loading household photos...</div>
         ) : filtered.length === 0 ? (
@@ -158,13 +158,19 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                 className="group text-left theme-card datapad-panel datapad-brackets overflow-hidden bg-surface border border-edge hover:border-accent/60 transition-all focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
               >
                 <div className="relative aspect-[4/3] bg-subtle overflow-hidden">
-                  <img
-                    src={resolveServerUrl(item.attachment.downloadUrl)}
-                    alt={item.caption || item.attachment.originalName}
-                    referrerPolicy="no-referrer"
-                    loading="lazy"
-                    className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-200"
-                  />
+                  {item.attachment.downloadUrl ? (
+                    <img
+                      src={resolveServerUrl(item.attachment.downloadUrl)}
+                      alt={item.caption || item.attachment.originalName}
+                      referrerPolicy="no-referrer"
+                      loading="lazy"
+                      className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-200"
+                    />
+                  ) : (
+                    <div className="w-full h-full flex items-center justify-center text-xs text-muted">
+                      Loading photo...
+                    </div>
+                  )}
                   {item.expiresAt !== null && (
                     <span className="absolute top-2 right-2 w-7 h-7 theme-control bg-black/70 text-[#F6D6A8] flex items-center justify-center">
                       <Timer className="w-3.5 h-3.5" />

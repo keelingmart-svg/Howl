@@ -6,7 +6,9 @@ import type {
   Channel,
   ChatMessage,
   GalleryItem,
+  InstallerPackageKind,
   SelfDestructSeconds,
+  StandaloneInstallersInfo,
   StorageStats,
 } from '../shared/types';
 import {normalizeServerBaseUrl, resolveServerUrl} from './serverEndpoint';
@@ -19,6 +21,236 @@ export const AVATAR_STYLES: Record<AvatarTone, {bg: string; text: string; label:
   moss: {bg: 'bg-[#5B6D43]', text: 'text-[#FAF8F5]', label: 'Meadow Moss'},
   berry: {bg: 'bg-[#8F423B]', text: 'text-[#FAF8F5]', label: 'Cranberry'},
 };
+
+interface NativeHttpResponse {
+  ok: boolean;
+  status: number;
+  contentType: string;
+  text: string;
+  error?: string;
+}
+
+let nativeReqSeq = 0;
+let preferredAndroidTransport: 'native' | 'fetch' = 'native';
+const pendingNativeRequests = new Map<
+  string,
+  {resolve: (res: NativeHttpResponse) => void; timer: number}
+>();
+
+function ensureNativeHttpResolver(): void {
+  if (typeof window === 'undefined') return;
+  if (!window.__howlNativeHttpResolve) {
+    window.__howlNativeHttpResolve = (requestId: string, rawJson: string) => {
+      const pending = pendingNativeRequests.get(requestId);
+      if (!pending) return;
+      pendingNativeRequests.delete(requestId);
+      window.clearTimeout(pending.timer);
+      try {
+        const parsed = JSON.parse(rawJson) as NativeHttpResponse;
+        pending.resolve({
+          ok: Boolean(parsed.ok),
+          status: Number(parsed.status) || 0,
+          contentType: String(parsed.contentType || ''),
+          text: String(parsed.text || ''),
+          error: parsed.error ? String(parsed.error) : '',
+        });
+      } catch {
+        pending.resolve({
+          ok: false,
+          status: 0,
+          contentType: '',
+          text: '',
+          error: 'Invalid response from native Android HTTP bridge.',
+        });
+      }
+    };
+  }
+}
+
+function shouldUseNativeAndroidHttp(resolvedUrl: string): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.HowlAndroid?.httpRequestAsync === 'function' &&
+    /^https?:\/\//i.test(resolvedUrl)
+  );
+}
+
+function formatNativeHttpError(rawError: string, targetUrl: string): string {
+  const clean = (rawError || '').trim();
+  const shortDetail = clean.length > 140 ? `${clean.slice(0, 140)}…` : clean;
+  const lower = clean.toLowerCase();
+  if (lower.includes('econnrefused') || lower.includes('connectexception')) {
+    return `Connection refused by ${targetUrl}. Make sure Howl is open on your Windows 11 PC.`;
+  }
+  if (lower.includes('native bridge did not respond')) {
+    return `Android app bridge timed out reaching ${targetUrl}. Try reinstalling the latest APK and restarting the app.`;
+  }
+  if (lower.includes('timed out') || lower.includes('timeout')) {
+    return `Connection timed out reaching ${targetUrl}. Confirm both devices are on the same Wi-Fi, pause any phone VPN, and check Windows Firewall port 3000.${shortDetail ? ` (${shortDetail})` : ''}`;
+  }
+  if (
+    lower.includes('ehostunreach') ||
+    lower.includes('enetunreach') ||
+    lower.includes('noroutetohost')
+  ) {
+    return `Could not reach ${targetUrl} on this Wi-Fi network. Double-check your PC’s IP address and Wi-Fi.${shortDetail ? ` (${shortDetail})` : ''}`;
+  }
+  if (lower.includes('unknownhost')) {
+    return `Host not found for ${targetUrl}. Check the IP address and try again.`;
+  }
+  if (lower.includes('ssl') || lower.includes('cert')) {
+    return `HTTPS certificate was rejected for ${targetUrl}. Try http:// instead of https://.`;
+  }
+  if (clean) {
+    return `Could not reach Howl Home Server (${shortDetail}). Make sure Howl is running on your Windows 11 PC.`;
+  }
+  return 'Could not reach your Howl Home Server. Check that your phone and Windows 11 PC are on the same home Wi-Fi and that Howl is running on your PC.';
+}
+
+function callNativeHttpRequest(
+  method: string,
+  url: string,
+  headers: Record<string, string>,
+  bodyText: string,
+  timeoutMs = 12000,
+): Promise<NativeHttpResponse> {
+  ensureNativeHttpResolver();
+  const bridge = window.HowlAndroid;
+  if (!bridge?.httpRequestAsync) {
+    return Promise.resolve({
+      ok: false,
+      status: 0,
+      contentType: '',
+      text: '',
+      error: 'Native Android HTTP bridge unavailable',
+    });
+  }
+
+  nativeReqSeq += 1;
+  const requestId = `nh_${Date.now()}_${nativeReqSeq}`;
+
+  return new Promise<NativeHttpResponse>((resolve) => {
+    const timer = window.setTimeout(() => {
+      if (pendingNativeRequests.delete(requestId)) {
+        resolve({
+          ok: false,
+          status: 0,
+          contentType: '',
+          text: '',
+          error: 'Native bridge did not respond in time',
+        });
+      }
+    }, timeoutMs + 3500);
+
+    pendingNativeRequests.set(requestId, {resolve, timer});
+    try {
+      bridge.httpRequestAsync!(
+        requestId,
+        method.toUpperCase(),
+        url,
+        JSON.stringify(headers),
+        bodyText,
+        timeoutMs,
+      );
+    } catch (err) {
+      pendingNativeRequests.delete(requestId);
+      window.clearTimeout(timer);
+      resolve({
+        ok: false,
+        status: 0,
+        contentType: '',
+        text: '',
+        error: err instanceof Error ? err.message : 'Native HTTP bridge error',
+      });
+    }
+  });
+}
+
+function blobToBase64Payload(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || '');
+      const comma = result.indexOf(',');
+      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+    };
+    reader.onerror = () => reject(new Error('Could not read file for upload.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function callNativeMultipartUpload(
+  url: string,
+  authHeader: string,
+  form: FormData,
+  timeoutMs = 45000,
+): Promise<NativeHttpResponse> {
+  ensureNativeHttpResolver();
+  const bridge = window.HowlAndroid;
+  if (!bridge?.uploadMultipartAsync) {
+    return {
+      ok: false,
+      status: 0,
+      contentType: '',
+      text: '',
+      error: 'Native multipart upload unavailable',
+    };
+  }
+
+  const fileEntry = form.get('file');
+  if (!(fileEntry instanceof Blob)) {
+    throw new Error('No file selected for upload.');
+  }
+  const fileName =
+    fileEntry instanceof File && fileEntry.name ? fileEntry.name : 'attachment.bin';
+  const mimeType = fileEntry.type || 'application/octet-stream';
+  const textField = typeof form.get('text') === 'string' ? String(form.get('text')) : '';
+  const ttlSeconds =
+    typeof form.get('ttlSeconds') === 'string' ? String(form.get('ttlSeconds')) : '';
+  const base64Data = await blobToBase64Payload(fileEntry);
+
+  nativeReqSeq += 1;
+  const requestId = `nu_${Date.now()}_${nativeReqSeq}`;
+
+  return new Promise<NativeHttpResponse>((resolve) => {
+    const timer = window.setTimeout(() => {
+      if (pendingNativeRequests.delete(requestId)) {
+        resolve({
+          ok: false,
+          status: 0,
+          contentType: '',
+          text: '',
+          error: 'Upload timed out',
+        });
+      }
+    }, timeoutMs + 3000);
+
+    pendingNativeRequests.set(requestId, {resolve, timer});
+    try {
+      bridge.uploadMultipartAsync!(
+        requestId,
+        url,
+        authHeader,
+        fileName,
+        mimeType,
+        base64Data,
+        textField,
+        ttlSeconds,
+        timeoutMs,
+      );
+    } catch (err) {
+      pendingNativeRequests.delete(requestId);
+      window.clearTimeout(timer);
+      resolve({
+        ok: false,
+        status: 0,
+        contentType: '',
+        text: '',
+        error: err instanceof Error ? err.message : 'Native upload bridge error',
+      });
+    }
+  });
+}
 
 async function requestJson<T>(
   url: string,
@@ -33,17 +265,128 @@ async function requestJson<T>(
     headers.set('Content-Type', 'application/json');
   }
 
-  const res = await fetch(resolveServerUrl(url), {...options, headers});
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error((data as {error?: string}).error || `Request failed (${res.status})`);
+  const targetUrl = resolveServerUrl(url);
+  let ok = false;
+  let status = 0;
+  let contentType = '';
+  let text = '';
+
+  const runNative = async (): Promise<NativeHttpResponse> => {
+    if (options.body instanceof FormData && window.HowlAndroid?.uploadMultipartAsync) {
+      return callNativeMultipartUpload(
+        targetUrl,
+        headers.get('Authorization') || '',
+        options.body,
+      );
+    }
+    const headerObj: Record<string, string> = {};
+    headers.forEach((value, key) => {
+      headerObj[key] = value;
+    });
+    const bodyText = typeof options.body === 'string' ? options.body : '';
+    return callNativeHttpRequest(options.method || 'GET', targetUrl, headerObj, bodyText);
+  };
+
+  const runFetch = async (): Promise<NativeHttpResponse | null> => {
+    try {
+      const res = await fetch(targetUrl, {cache: 'no-store', ...options, headers});
+      return {
+        ok: res.ok,
+        status: res.status,
+        contentType: res.headers.get('content-type') || '',
+        text: await res.text(),
+        error: '',
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  if (shouldUseNativeAndroidHttp(targetUrl)) {
+    let resolved: NativeHttpResponse | null = null;
+    let nativeErr = '';
+
+    if (preferredAndroidTransport === 'fetch') {
+      resolved = await runFetch();
+      if (!resolved) {
+        const nativeRes = await runNative();
+        if (nativeRes.status > 0) {
+          preferredAndroidTransport = 'native';
+          resolved = nativeRes;
+        } else {
+          nativeErr = nativeRes.error || '';
+        }
+      }
+    } else {
+      const nativeRes = await runNative();
+      if (nativeRes.status > 0) {
+        resolved = nativeRes;
+      } else {
+        nativeErr = nativeRes.error || '';
+        const fallbackFetch = await runFetch();
+        if (fallbackFetch) {
+          preferredAndroidTransport = 'fetch';
+          resolved = fallbackFetch;
+        }
+      }
+    }
+
+    if (!resolved || resolved.status === 0) {
+      throw new Error(formatNativeHttpError(nativeErr, targetUrl));
+    }
+    ok = resolved.ok;
+    status = resolved.status;
+    contentType = resolved.contentType;
+    text = resolved.text;
+  } else {
+    const fetchRes = await runFetch();
+    if (!fetchRes) {
+      throw new Error(
+        'Could not reach your Howl Home Server. Check that your phone and Windows 11 PC are on the same home Wi-Fi and that Howl is running on your PC.',
+      );
+    }
+    ok = fetchRes.ok;
+    status = fetchRes.status;
+    contentType = fetchRes.contentType;
+    text = fetchRes.text;
+  }
+
+  let data: unknown = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = null;
+    }
+  }
+  if (!ok) {
+    const errMsg =
+      data && typeof data === 'object' && typeof (data as {error?: unknown}).error === 'string'
+        ? (data as {error: string}).error
+        : `Request failed (${status})`;
+    throw new Error(errMsg);
+  }
+  if (!contentType.includes('application/json') || !data || typeof data !== 'object') {
+    throw new Error(
+      'No Howl home server responded at this address. Enter your Windows 11 PC server address below.',
+    );
   }
   return data as T;
 }
 
 export const api = {
-  getAuthStatus(): Promise<AuthStatusResponse> {
-    return requestJson<AuthStatusResponse>('/api/auth/status');
+  async getAuthStatus(): Promise<AuthStatusResponse> {
+    const data = await requestJson<AuthStatusResponse>('/api/auth/status');
+    if (
+      typeof data.householdName !== 'string' ||
+      !data.network ||
+      !Array.isArray(data.network.localUrls)
+    ) {
+      throw new Error(
+        'No Howl home server responded at this address. Enter your Windows 11 PC server address below.',
+      );
+    }
+    return data;
   },
 
   setupHousehold(payload: {
@@ -113,6 +456,21 @@ export const api = {
       {
         method: 'POST',
         body: form,
+      },
+      token,
+    );
+  },
+
+  editMessage(
+    token: string,
+    messageId: string,
+    text: string,
+  ): Promise<{message: ChatMessage; channel: Channel}> {
+    return requestJson<{message: ChatMessage; channel: Channel}>(
+      `/api/messages/${encodeURIComponent(messageId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({text}),
       },
       token,
     );
@@ -200,7 +558,20 @@ export const api = {
   },
 
   async fetchWindowsScript(token: string, format: 'ps1' | 'bat'): Promise<string> {
-    const res = await fetch(resolveServerUrl(`/api/install/windows-script?format=${format}`), {
+    const targetUrl = resolveServerUrl(`/api/install/windows-script?format=${format}`);
+    if (shouldUseNativeAndroidHttp(targetUrl)) {
+      const nativeRes = await callNativeHttpRequest(
+        'GET',
+        targetUrl,
+        {Authorization: `Bearer ${token}`},
+        '',
+      );
+      if (!nativeRes.ok) {
+        throw new Error('Could not generate Windows 11 launcher script.');
+      }
+      return nativeRes.text;
+    }
+    const res = await fetch(targetUrl, {
       headers: {Authorization: `Bearer ${token}`},
     });
     if (!res.ok) {
@@ -209,8 +580,24 @@ export const api = {
     return res.text();
   },
 
-  async fetchBuildScript(token: string, target: 'windows-exe' | 'android-apk'): Promise<string> {
-    const res = await fetch(resolveServerUrl(`/api/install/build-script?target=${target}`), {
+  async fetchBuildScript(
+    token: string,
+    target: 'windows-exe' | 'android-apk' | 'menu-bat',
+  ): Promise<string> {
+    const targetUrl = resolveServerUrl(`/api/install/build-script?target=${target}`);
+    if (shouldUseNativeAndroidHttp(targetUrl)) {
+      const nativeRes = await callNativeHttpRequest(
+        'GET',
+        targetUrl,
+        {Authorization: `Bearer ${token}`},
+        '',
+      );
+      if (!nativeRes.ok) {
+        throw new Error('Could not download standalone build script.');
+      }
+      return nativeRes.text;
+    }
+    const res = await fetch(targetUrl, {
       headers: {Authorization: `Bearer ${token}`},
     });
     if (!res.ok) {
@@ -219,33 +606,154 @@ export const api = {
     return res.text();
   },
 
+  saveGithubRepo(
+    token: string,
+    githubRepo: string,
+  ): Promise<{installers: StandaloneInstallersInfo}> {
+    return requestJson<{installers: StandaloneInstallersInfo}>(
+      '/api/install/config',
+      {
+        method: 'PATCH',
+        body: JSON.stringify({githubRepo}),
+      },
+      token,
+    );
+  },
+
+  uploadInstallerPackage(
+    token: string,
+    kind: InstallerPackageKind,
+    file: File,
+  ): Promise<{installers: StandaloneInstallersInfo}> {
+    const form = new FormData();
+    form.append('file', file);
+    return requestJson<{installers: StandaloneInstallersInfo}>(
+      `/api/install/package/${encodeURIComponent(kind)}`,
+      {
+        method: 'POST',
+        body: form,
+      },
+      token,
+    );
+  },
+
+  deleteInstallerPackage(
+    token: string,
+    kind: InstallerPackageKind,
+  ): Promise<{installers: StandaloneInstallersInfo}> {
+    return requestJson<{installers: StandaloneInstallersInfo}>(
+      `/api/install/package/${encodeURIComponent(kind)}`,
+      {method: 'DELETE'},
+      token,
+    );
+  },
+
   async testServerConnection(rawUrl: string): Promise<{
     normalizedUrl: string;
     status: AuthStatusResponse;
   }> {
-    const normalizedUrl = normalizeServerBaseUrl(rawUrl);
+    const trimmed = rawUrl.trim();
+    const normalizedUrl = normalizeServerBaseUrl(trimmed);
     if (!normalizedUrl) {
       throw new Error('Enter a valid address like http://192.168.1.42:3000');
     }
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 6500);
-    try {
-      const res = await fetch(`${normalizedUrl}/api/auth/status`, {
-        signal: controller.signal,
-      });
-      const data = await res.json().catch(() => null);
-      if (!res.ok || !data || typeof (data as AuthStatusResponse).householdName !== 'string') {
-        throw new Error('No Howl home server responded at that address.');
-      }
-      return {normalizedUrl, status: data as AuthStatusResponse};
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        throw new Error('Connection timed out. Check Wi-Fi and your Windows 11 firewall.');
-      }
-      throw err instanceof Error ? err : new Error('Could not reach Howl server at that address.');
-    } finally {
-      window.clearTimeout(timer);
+
+    const hasExplicitScheme = /^https?:\/\//i.test(trimmed);
+    const parsed = new URL(normalizedUrl);
+    const candidates: string[] = [];
+    const pushUnique = (u: string) => {
+      if (!candidates.includes(u)) candidates.push(u);
+    };
+
+    // If the user typed a LAN IP without a port (e.g. 192.168.1.42), try :3000 first
+    if (!parsed.port) {
+      pushUnique(`${parsed.protocol}//${parsed.hostname}:3000`);
     }
+    pushUnique(normalizedUrl);
+    if (!hasExplicitScheme) {
+      pushUnique(`https://${parsed.hostname}:${parsed.port || '3000'}`);
+    }
+
+    let lastError: Error | null = null;
+    for (const candidate of candidates) {
+      const statusUrl = `${candidate}/api/auth/status`;
+      if (shouldUseNativeAndroidHttp(statusUrl)) {
+        const nativeRes = await callNativeHttpRequest('GET', statusUrl, {}, '', 6000);
+        if (nativeRes.status > 0) {
+          let data: unknown = null;
+          try {
+            data = nativeRes.text ? JSON.parse(nativeRes.text) : null;
+          } catch {
+            data = null;
+          }
+          if (
+            nativeRes.ok &&
+            data &&
+            typeof (data as AuthStatusResponse).householdName === 'string'
+          ) {
+            preferredAndroidTransport = 'native';
+            return {normalizedUrl: candidate, status: data as AuthStatusResponse};
+          }
+          lastError = new Error(
+            nativeRes.status === 403
+              ? 'Howl PC server rejected this connection (LAN-Only mode). Make sure your phone is on the same home Wi-Fi.'
+              : `No Howl home server responded at ${candidate} (HTTP ${nativeRes.status}).`,
+          );
+          continue;
+        }
+
+        // Automatic fallback to Chromium WebView fetch() in case OEM network routing blocks Java sockets
+        const fallbackController = new AbortController();
+        const fallbackTimer = window.setTimeout(() => fallbackController.abort(), 4500);
+        try {
+          const res = await fetch(statusUrl, {
+            cache: 'no-store',
+            signal: fallbackController.signal,
+          });
+          const data = await res.json().catch(() => null);
+          if (res.ok && data && typeof (data as AuthStatusResponse).householdName === 'string') {
+            preferredAndroidTransport = 'fetch';
+            return {normalizedUrl: candidate, status: data as AuthStatusResponse};
+          }
+        } catch {
+          // Keep the richer native error below
+        } finally {
+          window.clearTimeout(fallbackTimer);
+        }
+
+        lastError = new Error(formatNativeHttpError(nativeRes.error || '', candidate));
+        continue;
+      }
+
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 5500);
+      try {
+        const res = await fetch(statusUrl, {
+          cache: 'no-store',
+          signal: controller.signal,
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data || typeof (data as AuthStatusResponse).householdName !== 'string') {
+          lastError = new Error('No Howl home server responded at that address.');
+          continue;
+        }
+        return {normalizedUrl: candidate, status: data as AuthStatusResponse};
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          lastError = new Error(
+            'Connection timed out. Confirm your phone and PC are on the same Wi-Fi and Windows Firewall allows port 3000.',
+          );
+        } else {
+          lastError = new Error(
+            'Could not reach Howl Home Server at that address. Make sure Howl is open on your Windows 11 PC (port 3000) and both devices are on the same Wi-Fi.',
+          );
+        }
+      } finally {
+        window.clearTimeout(timer);
+      }
+    }
+
+    throw lastError || new Error('Could not reach Howl server at that address.');
   },
 };
 

@@ -1,6 +1,6 @@
 {
   "name": "Howl",
   "description": "Private home-network family messenger for Android and Windows 11 with real-time chats, photos, file transfers, self-destructing messages, and local storage cleanup.",
-  "requestFramePermissions": ["camera"],
+  "requestFramePermissions": ["camera", "microphone"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

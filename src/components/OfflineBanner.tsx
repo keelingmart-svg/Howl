@@ -2,12 +2,19 @@ import React from 'react';
 import {WifiOff} from 'lucide-react';
 import {useOnlineStatus} from '../hooks/useOnlineStatus';
 
+import type {ConnectionMode} from '../lib/connectionMode';
+
 interface OfflineBannerProps {
   wsConnected: boolean;
   authenticated: boolean;
+  connectionMode?: ConnectionMode;
 }
 
-export const OfflineBanner: React.FC<OfflineBannerProps> = ({wsConnected, authenticated}) => {
+export const OfflineBanner: React.FC<OfflineBannerProps> = ({
+  wsConnected,
+  authenticated,
+  connectionMode = 'cloud',
+}) => {
   const isOnline = useOnlineStatus();
 
   if (isOnline && (!authenticated || wsConnected)) {
@@ -22,8 +29,12 @@ export const OfflineBanner: React.FC<OfflineBannerProps> = ({wsConnected, authen
       <WifiOff className="w-3.5 h-3.5 shrink-0" />
       <span>
         {!isOnline
-          ? 'Offline — connect back to your home Wi-Fi to send and receive messages.'
-          : 'Reconnecting to your home network...'}
+          ? connectionMode === 'cloud'
+            ? 'Offline — reconnect to Wi-Fi or mobile data to sync family messages.'
+            : 'Offline — connect back to your home Wi-Fi to send and receive messages.'
+          : connectionMode === 'cloud'
+            ? 'Reconnecting to Howl Cloud Sync...'
+            : 'Reconnecting to your home network...'}
       </span>
     </div>
   );

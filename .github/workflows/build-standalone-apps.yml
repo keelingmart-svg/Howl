@@ -6,6 +6,9 @@ on:
     tags:
       - 'v*'
 
+permissions:
+  contents: write
+
 jobs:
   build-windows-exe:
     name: Build Windows 11 Desktop EXE
@@ -28,16 +31,33 @@ jobs:
           npm run build:server
 
       - name: Install Electron & electron-builder
-        run: npm install --no-save electron electron-builder
+        run: npm install --no-save --no-audit --no-fund electron electron-builder
 
       - name: Package Windows 11 Installer & Portable EXE
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
         run: npx electron-builder --win --config electron-builder.yml
+
+      - name: Normalize Windows 11 Release Filenames
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "release-assets" | Out-Null
+          $setup = Get-ChildItem "release\*Setup*.exe" | Select-Object -First 1
+          $portable = Get-ChildItem "release\*Portable*.exe" | Select-Object -First 1
+          if ($setup) { Copy-Item $setup.FullName "release-assets\Howl-Windows11-Setup.exe" }
+          if ($portable) { Copy-Item $portable.FullName "release-assets\Howl-Windows11-Portable.exe" }
+          $assets = Get-ChildItem "release-assets\*.exe" -ErrorAction SilentlyContinue
+          if (-not $assets -or $assets.Count -eq 0) {
+            Write-Error "No Windows 11 .exe installers were produced in release/"
+            exit 1
+          }
+          $assets
 
       - name: Upload Windows 11 EXE Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: Howl-Windows11-EXE
-          path: release/*.exe
+          path: release-assets/*.exe
 
   build-android-apk:
     name: Build Android APK
@@ -77,11 +97,52 @@ jobs:
 
       - name: Prepare Howl-Android.apk artifact
         run: |
-          mkdir -p release
-          cp android/app/build/outputs/apk/debug/app-debug.apk release/Howl-Android.apk
+          mkdir -p release-assets
+          cp android/app/build/outputs/apk/debug/app-debug.apk release-assets/Howl-Android.apk
 
       - name: Upload Android APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Howl-Android-APK
-          path: release/Howl-Android.apk
+          path: release-assets/Howl-Android.apk
+
+  publish-release:
+    name: Publish Direct-Download GitHub Release
+    needs: [build-windows-exe, build-android-apk]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Windows EXE artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: Howl-Windows11-EXE
+          path: release-assets
+
+      - name: Download Android APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: Howl-Android-APK
+          path: release-assets
+
+      - name: Publish direct-download GitHub Release (no ZIPs, no sign-in required)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            TITLE="Howl ${TAG} — Android APK & Windows 11 Desktop App"
+          else
+            TAG="howl-latest"
+            TITLE="Howl Latest — Android APK & Windows 11 Desktop App"
+          fi
+
+          NOTES="Direct-download standalone Howl apps (no Chrome required):
+          - **Android**: Download **Howl-Android.apk** and tap to install.
+          - **Windows 11**: Run **Howl-Windows11-Setup.exe** (or **Howl-Windows11-Portable.exe**). The Windows 11 desktop app runs your private home server automatically in the system tray."
+
+          if gh release view "${TAG}" --repo "${GH_REPO}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-assets/* --clobber --repo "${GH_REPO}"
+            gh release edit "${TAG}" --title "${TITLE}" --notes "${NOTES}" --latest --repo "${GH_REPO}"
+          else
+            gh release create "${TAG}" release-assets/* --title "${TITLE}" --notes "${NOTES}" --latest --repo "${GH_REPO}"
+          fi

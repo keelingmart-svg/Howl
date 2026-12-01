@@ -7,6 +7,7 @@ import https from "node:https";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import zlib from "node:zlib";
 import express from "express";
 import multer from "multer";
 import QRCode from "qrcode";
@@ -18,9 +19,11 @@ var IS_PROD = process.env.NODE_ENV === "production";
 var LAN_ONLY_MODE = String(process.env.LAN_ONLY_MODE || "").toLowerCase() === "true";
 var ENABLE_LOCAL_HTTPS = String(process.env.ENABLE_LOCAL_HTTPS || "").toLowerCase() === "true";
 var ENV_PASSCODE = (process.env.HOUSEHOLD_PASSCODE || "").trim();
-var SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString("hex");
+var ENV_SESSION_SECRET = (process.env.SESSION_SECRET || "").trim();
 var DATA_DIR = process.env.HOWL_DATA_DIR ? path.resolve(process.env.HOWL_DATA_DIR) : path.resolve(__dirname, "data");
 var UPLOADS_DIR = path.resolve(DATA_DIR, "uploads");
+var INSTALLERS_DIR = path.resolve(DATA_DIR, "installers");
+var RELEASE_DIR = path.resolve(__dirname, "release");
 var STATE_FILE = path.resolve(DATA_DIR, "howl-state.json");
 var CERTS_DIR = process.env.HOWL_CERTS_DIR ? path.resolve(process.env.HOWL_CERTS_DIR) : path.resolve(__dirname, "certs");
 var DIST_DIR = process.env.HOWL_DIST_DIR ? path.resolve(process.env.HOWL_DIST_DIR) : path.resolve(__dirname, "dist");
@@ -28,6 +31,7 @@ var DEFAULT_CERT_FILE = path.resolve(CERTS_DIR, "howl-lan.pem");
 var DEFAULT_KEY_FILE = path.resolve(CERTS_DIR, "howl-lan-key.pem");
 var DEFAULT_CA_FILE = path.resolve(CERTS_DIR, "howl-rootCA.pem");
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+fs.mkdirSync(INSTALLERS_DIR, { recursive: true });
 function loadLocalHttpsCredentials() {
   if (!ENABLE_LOCAL_HTTPS) return null;
   if (!DEFAULT_CERT_FILE.startsWith(CERTS_DIR + path.sep) || !DEFAULT_KEY_FILE.startsWith(CERTS_DIR + path.sep)) {
@@ -140,12 +144,67 @@ function loadState() {
   saveState(initial);
   return initial;
 }
+var lastSavedStateBytes = 0;
+function sleepSyncMs(ms) {
+  try {
+    const sab = new SharedArrayBuffer(4);
+    Atomics.wait(new Int32Array(sab), 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+    }
+  }
+}
 function saveState(nextState) {
+  const serialized = JSON.stringify(nextState, null, 2);
+  lastSavedStateBytes = Buffer.byteLength(serialized, "utf-8");
   const tmpPath = `${STATE_FILE}.${crypto.randomBytes(6).toString("hex")}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(nextState, null, 2), "utf-8");
-  fs.renameSync(tmpPath, STATE_FILE);
+  try {
+    fs.writeFileSync(tmpPath, serialized, "utf-8");
+    let renamed = false;
+    let lastRenameErr = null;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try {
+        fs.renameSync(tmpPath, STATE_FILE);
+        renamed = true;
+        break;
+      } catch (err) {
+        lastRenameErr = err;
+        const code = err?.code || "";
+        if (code === "EPERM" || code === "EBUSY" || code === "EACCES") {
+          sleepSyncMs(20 * (attempt + 1));
+          continue;
+        }
+        break;
+      }
+    }
+    if (!renamed) {
+      fs.writeFileSync(STATE_FILE, serialized, "utf-8");
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+      }
+      if (lastRenameErr) {
+        console.warn(
+          "Howl state rename fell back to direct write after lock:",
+          lastRenameErr?.code || lastRenameErr
+        );
+      }
+    }
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+    }
+    console.error("Howl failed to persist state.json (keeping in-memory state alive):", err);
+  }
 }
 var state = loadState();
+if (!ENV_SESSION_SECRET && !state.sessionSecret) {
+  state.sessionSecret = crypto.randomBytes(32).toString("hex");
+  saveState(state);
+}
+var SESSION_SECRET = ENV_SESSION_SECRET || state.sessionSecret || crypto.randomBytes(32).toString("hex");
 var activeClients = /* @__PURE__ */ new Set();
 var authAttempts = /* @__PURE__ */ new Map();
 function checkAuthRateLimit(ip) {
@@ -220,11 +279,321 @@ function getNetworkInfo(req) {
     passcodeSource: ENV_PASSCODE ? "env" : state.passcodeHash ? "claimed" : "unconfigured"
   };
 }
+function normalizeGithubRepoSlug(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let candidate = trimmed.replace(/^https?:\/\/(www\.)?github\.com\//i, "").replace(/^github\.com\//i, "").replace(/\.git$/i, "");
+  const segments = candidate.split("/").filter(Boolean);
+  if (segments.length < 2) return null;
+  const slug = `${segments[0]}/${segments[1]}`;
+  if (slug.includes("..")) return null;
+  if (!/^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/.test(slug)) {
+    return null;
+  }
+  return slug;
+}
+var ENV_RELEASES_REPO = normalizeGithubRepoSlug(process.env.HOWL_RELEASES_REPO || "") || "";
+var INSTALLER_TARGET_FILENAMES = {
+  "android-apk": "Howl-Android.apk",
+  "windows-exe": "Howl-Windows11-Setup.exe"
+};
+function resolveLocalInstallerFile(kind) {
+  const canonicalName = INSTALLER_TARGET_FILENAMES[kind];
+  const uploadedPath = path.resolve(INSTALLERS_DIR, canonicalName);
+  if (uploadedPath.startsWith(INSTALLERS_DIR + path.sep) && fs.existsSync(uploadedPath)) {
+    try {
+      const stat = fs.statSync(uploadedPath);
+      if (stat.isFile() && stat.size > 0) {
+        return {
+          filePath: uploadedPath,
+          filename: canonicalName,
+          sizeBytes: stat.size,
+          updatedAt: stat.mtimeMs,
+          source: "uploaded"
+        };
+      }
+    } catch {
+    }
+  }
+  try {
+    if (fs.existsSync(RELEASE_DIR) && fs.statSync(RELEASE_DIR).isDirectory()) {
+      const entries = fs.readdirSync(RELEASE_DIR);
+      let matchedName;
+      if (kind === "android-apk") {
+        matchedName = entries.find((f) => f.toLowerCase() === "howl-android.apk") || entries.find((f) => f.toLowerCase().endsWith(".apk"));
+      } else {
+        matchedName = entries.find((f) => f.toLowerCase().endsWith(".exe") && /setup/i.test(f)) || entries.find((f) => f.toLowerCase().endsWith(".exe"));
+      }
+      if (matchedName) {
+        const candidatePath = path.resolve(RELEASE_DIR, matchedName);
+        if (candidatePath.startsWith(RELEASE_DIR + path.sep) && fs.existsSync(candidatePath)) {
+          const stat = fs.statSync(candidatePath);
+          if (stat.isFile() && stat.size > 0) {
+            return {
+              filePath: candidatePath,
+              filename: matchedName,
+              sizeBytes: stat.size,
+              updatedAt: stat.mtimeMs,
+              source: "release-dir"
+            };
+          }
+        }
+      }
+    }
+  } catch {
+  }
+  return null;
+}
+function buildInstallerPackageInfo(kind) {
+  const found = resolveLocalInstallerFile(kind);
+  return {
+    available: found !== null,
+    filename: found ? found.filename : INSTALLER_TARGET_FILENAMES[kind],
+    sizeBytes: found ? found.sizeBytes : 0,
+    updatedAt: found ? found.updatedAt : 0,
+    source: found ? found.source : null,
+    downloadPath: `/api/install/package/${kind}`
+  };
+}
+function getStandaloneInstallersInfo(includeSignedKit = false) {
+  const activeRepo = ENV_RELEASES_REPO || normalizeGithubRepoSlug(state.githubRepo || "") || "";
+  const encodedRepo = activeRepo ? activeRepo.split("/").map((part) => encodeURIComponent(part)).join("/") : "";
+  const kitSourcesReady = includeSignedKit && getMissingKitSourceFiles(resolveProjectRootForKit()).length === 0;
+  return {
+    githubRepo: activeRepo,
+    githubRepoLockedByEnv: Boolean(ENV_RELEASES_REPO),
+    githubAndroidApkUrl: encodedRepo ? `https://github.com/${encodedRepo}/releases/latest/download/Howl-Android.apk` : null,
+    githubWindowsExeUrl: encodedRepo ? `https://github.com/${encodedRepo}/releases/latest/download/Howl-Windows11-Setup.exe` : null,
+    githubReleasesUrl: encodedRepo ? `https://github.com/${encodedRepo}/releases` : null,
+    githubActionsUrl: encodedRepo ? `https://github.com/${encodedRepo}/actions` : null,
+    windowsKitDownloadUrl: kitSourcesReady ? `/api/install/windows-kit?ft=${encodeURIComponent(signFileToken("windows-kit"))}` : null,
+    androidApk: buildInstallerPackageInfo("android-apk"),
+    windowsExe: buildInstallerPackageInfo("windows-exe")
+  };
+}
+var CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 3988292384 ^ c >>> 1 : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+function crc32(buf) {
+  let c = 4294967295;
+  for (let i = 0; i < buf.length; i++) {
+    c = CRC32_TABLE[(c ^ buf[i]) & 255] ^ c >>> 8;
+  }
+  return (c ^ 4294967295) >>> 0;
+}
+function toDosDateTime(date = /* @__PURE__ */ new Date()) {
+  const year = Math.max(1980, Math.min(2107, date.getFullYear()));
+  const month = date.getMonth() + 1;
+  const day = date.getDate();
+  const hours = date.getHours();
+  const minutes = date.getMinutes();
+  const seconds = Math.floor(date.getSeconds() / 2);
+  const dosTime = (hours & 31) << 11 | (minutes & 63) << 5 | seconds & 31;
+  const dosDate = (year - 1980 & 127) << 9 | (month & 15) << 5 | day & 31;
+  return { dosTime, dosDate };
+}
+function createZipBuffer(entries) {
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+  const { dosTime, dosDate } = toDosDateTime(/* @__PURE__ */ new Date());
+  const fileMap = /* @__PURE__ */ new Map();
+  const dirSet = /* @__PURE__ */ new Set();
+  for (const entry of entries) {
+    const normalized = entry.name.replace(/\\/g, "/").replace(/^\/+/, "");
+    if (!normalized || normalized.endsWith("/")) continue;
+    fileMap.set(normalized, entry.data);
+    const parts = normalized.split("/");
+    let prefix = "";
+    for (let i = 0; i < parts.length - 1; i++) {
+      prefix += `${parts[i]}/`;
+      dirSet.add(prefix);
+    }
+  }
+  const orderedRecords = [];
+  for (const dirName of Array.from(dirSet).sort()) {
+    orderedRecords.push({ name: dirName, data: Buffer.alloc(0), isDir: true });
+  }
+  for (const fileName of Array.from(fileMap.keys()).sort()) {
+    orderedRecords.push({ name: fileName, data: fileMap.get(fileName), isDir: false });
+  }
+  for (const record of orderedRecords) {
+    const nameBuf = Buffer.from(record.name, "utf-8");
+    const useDeflate = !record.isDir && record.data.length > 0;
+    const method = useDeflate ? 8 : 0;
+    const compressed = useDeflate ? zlib.deflateRawSync(record.data, { level: 6 }) : record.data;
+    const crc = record.isDir ? 0 : crc32(record.data);
+    const externalAttrs = record.isDir ? 16 : 32;
+    const localHeader = Buffer.alloc(30);
+    localHeader.writeUInt32LE(67324752, 0);
+    localHeader.writeUInt16LE(20, 4);
+    localHeader.writeUInt16LE(2048, 6);
+    localHeader.writeUInt16LE(method, 8);
+    localHeader.writeUInt16LE(dosTime, 10);
+    localHeader.writeUInt16LE(dosDate, 12);
+    localHeader.writeUInt32LE(crc, 14);
+    localHeader.writeUInt32LE(compressed.length, 18);
+    localHeader.writeUInt32LE(record.data.length, 22);
+    localHeader.writeUInt16LE(nameBuf.length, 26);
+    localHeader.writeUInt16LE(0, 28);
+    localParts.push(localHeader, nameBuf, compressed);
+    const centralHeader = Buffer.alloc(46);
+    centralHeader.writeUInt32LE(33639248, 0);
+    centralHeader.writeUInt16LE(20, 4);
+    centralHeader.writeUInt16LE(20, 6);
+    centralHeader.writeUInt16LE(2048, 8);
+    centralHeader.writeUInt16LE(method, 10);
+    centralHeader.writeUInt16LE(dosTime, 12);
+    centralHeader.writeUInt16LE(dosDate, 14);
+    centralHeader.writeUInt32LE(crc, 16);
+    centralHeader.writeUInt32LE(compressed.length, 20);
+    centralHeader.writeUInt32LE(record.data.length, 24);
+    centralHeader.writeUInt16LE(nameBuf.length, 28);
+    centralHeader.writeUInt16LE(0, 30);
+    centralHeader.writeUInt16LE(0, 32);
+    centralHeader.writeUInt16LE(0, 34);
+    centralHeader.writeUInt16LE(0, 36);
+    centralHeader.writeUInt32LE(externalAttrs, 38);
+    centralHeader.writeUInt32LE(offset, 42);
+    centralParts.push(centralHeader, nameBuf);
+    offset += localHeader.length + nameBuf.length + compressed.length;
+  }
+  const centralSize = centralParts.reduce((sum, b) => sum + b.length, 0);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(101010256, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(orderedRecords.length, 8);
+  eocd.writeUInt16LE(orderedRecords.length, 10);
+  eocd.writeUInt32LE(centralSize, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+  return Buffer.concat([...localParts, ...centralParts, eocd]);
+}
+var REQUIRED_KIT_FILES = [
+  "package.json",
+  "tsconfig.json",
+  "vite.config.ts",
+  "index.html",
+  "server.ts",
+  "capacitor.config.ts",
+  "electron-builder.yml",
+  "firebase-applet-config.json",
+  "src/App.tsx",
+  "src/main.tsx",
+  "src/lib/notifications.ts",
+  "electron/main.cjs",
+  "electron/preload.cjs",
+  "scripts/Build-Howl-Apps.bat",
+  "scripts/Build-Howl-Windows-EXE.ps1",
+  "scripts/Build-Howl-Android-APK.ps1",
+  "scripts/configure-android.mjs"
+];
+function resolveProjectRootForKit() {
+  const candidates = [
+    path.resolve(__dirname),
+    path.resolve(__dirname, ".."),
+    path.resolve(process.cwd())
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(path.resolve(candidate, "package.json")) && fs.existsSync(path.resolve(candidate, "src", "App.tsx")) && fs.existsSync(path.resolve(candidate, "server.ts"))) {
+      return candidate;
+    }
+  }
+  for (const candidate of candidates) {
+    if (fs.existsSync(path.resolve(candidate, "package.json"))) {
+      return candidate;
+    }
+  }
+  return path.resolve(__dirname);
+}
+function getMissingKitSourceFiles(projectRoot) {
+  const missing = [];
+  for (const rel of REQUIRED_KIT_FILES) {
+    const abs = path.resolve(projectRoot, rel);
+    if (!abs.startsWith(projectRoot + path.sep) || !fs.existsSync(abs)) {
+      missing.push(rel);
+    }
+  }
+  return missing;
+}
+function collectSafeProjectFilesForKit() {
+  const entries = [];
+  const rootPrefix = "Howl-Windows11-Kit";
+  const projectRoot = resolveProjectRootForKit();
+  const missingFiles = getMissingKitSourceFiles(projectRoot);
+  const allowlistedRootFiles = [
+    "package.json",
+    "tsconfig.json",
+    "vite.config.ts",
+    "index.html",
+    "server.ts",
+    "metadata.json",
+    "firebase-applet-config.json",
+    "capacitor.config.ts",
+    "electron-builder.yml",
+    ".env.example",
+    ".gitignore"
+  ];
+  const addFileIfSafe = (absPath, zipRelPath) => {
+    const resolved = path.resolve(absPath);
+    if (!resolved.startsWith(projectRoot + path.sep)) return;
+    try {
+      const stat = fs.statSync(resolved);
+      if (stat.isFile() && stat.size <= 15 * 1024 * 1024) {
+        entries.push({
+          name: `${rootPrefix}/${zipRelPath}`,
+          data: fs.readFileSync(resolved)
+        });
+      }
+    } catch {
+    }
+  };
+  for (const rel of allowlistedRootFiles) {
+    addFileIfSafe(path.resolve(projectRoot, rel), rel);
+  }
+  const allowlistedDirs = ["src", "public", "electron", "scripts", ".github/workflows"];
+  const walkDir = (absDir, relBase) => {
+    const resolvedDir = path.resolve(absDir);
+    if (!resolvedDir.startsWith(projectRoot + path.sep) || !fs.existsSync(resolvedDir)) return;
+    let items;
+    try {
+      items = fs.readdirSync(resolvedDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const item of items) {
+      if (item.name.startsWith(".env") || item.name === "node_modules" || item.name === ".git") continue;
+      const childAbs = path.resolve(resolvedDir, item.name);
+      const childRel = `${relBase}/${item.name}`;
+      if (childRel === "public/assets/aistudio" || childRel.startsWith("public/assets/aistudio/")) {
+        continue;
+      }
+      if (item.isDirectory()) {
+        walkDir(childAbs, childRel);
+      } else if (item.isFile()) {
+        addFileIfSafe(childAbs, childRel);
+      }
+    }
+  };
+  for (const dirRel of allowlistedDirs) {
+    walkDir(path.resolve(projectRoot, dirRel), dirRel);
+  }
+  return { projectRoot, entries, missingFiles };
+}
 function signSessionToken(memberId) {
   const payload = {
     memberId,
-    exp: Date.now() + 1e3 * 60 * 60 * 24 * 7
-    // 7 days
+    exp: Date.now() + 1e3 * 60 * 60 * 24 * 30
+    // 30 days
   };
   const body = Buffer.from(JSON.stringify(payload), "utf-8").toString("base64url");
   const sig = crypto.createHmac("sha256", SESSION_SECRET).update(body).digest("base64url");
@@ -291,6 +660,7 @@ function toPublicMessage(msg) {
     text: msg.text,
     attachment: toPublicAttachment(msg.attachment),
     createdAt: msg.createdAt,
+    editedAt: msg.editedAt ?? null,
     expiresAt: msg.expiresAt
   };
 }
@@ -373,13 +743,16 @@ function computeStorageStats() {
       }
     }
   }
-  let stateBytes = 0;
-  try {
-    if (fs.existsSync(STATE_FILE)) {
-      stateBytes = fs.statSync(STATE_FILE).size;
+  let stateBytes = lastSavedStateBytes;
+  if (stateBytes <= 0) {
+    try {
+      if (fs.existsSync(STATE_FILE)) {
+        stateBytes = fs.statSync(STATE_FILE).size;
+        lastSavedStateBytes = stateBytes;
+      }
+    } catch {
+      stateBytes = 0;
     }
-  } catch {
-    stateBytes = 0;
   }
   const byChannel = Array.from(channelMap.values()).filter((item) => item.photoCount > 0 || item.fileCount > 0).sort((a, b) => b.totalBytes - a.totalBytes);
   return {
@@ -407,17 +780,53 @@ function refreshChannelPreview(channel) {
   if (latest.text.trim()) {
     channel.lastMessagePreview = latest.text.trim().slice(0, 80);
   } else if (latest.attachment) {
-    channel.lastMessagePreview = latest.attachment.isImage ? `Photo \xB7 ${latest.attachment.originalName}` : `File \xB7 ${latest.attachment.originalName}`;
+    if (latest.attachment.isImage) {
+      channel.lastMessagePreview = `Photo \xB7 ${latest.attachment.originalName}`;
+    } else if (latest.attachment.mimeType.toLowerCase().startsWith("audio/")) {
+      const durMatch = latest.attachment.originalName.match(/voice[-_]?note[-_](\d+)s/i);
+      if (durMatch) {
+        const secs = Number(durMatch[1]);
+        const mins = Math.floor(secs / 60);
+        const rem = secs % 60;
+        channel.lastMessagePreview = `Voice message (${mins}:${rem.toString().padStart(2, "0")})`;
+      } else {
+        channel.lastMessagePreview = "Voice message";
+      }
+    } else {
+      channel.lastMessagePreview = `File \xB7 ${latest.attachment.originalName}`;
+    }
   } else {
     channel.lastMessagePreview = "Message";
   }
 }
+function removeDeadClient(conn) {
+  const hadMember = conn.memberId;
+  activeClients.delete(conn);
+  try {
+    conn.ws.terminate();
+  } catch {
+  }
+  if (hadMember) {
+    const member = state.members.find((m) => m.id === hadMember);
+    if (member) {
+      member.lastSeenAt = Date.now();
+    }
+  }
+}
 function broadcastEvent(event, allowedMemberIds) {
   const payload = JSON.stringify(event);
-  for (const conn of activeClients) {
+  for (const conn of Array.from(activeClients)) {
     if (!conn.memberId || conn.ws.readyState !== 1) continue;
     if (allowedMemberIds && !allowedMemberIds.includes(conn.memberId)) continue;
-    conn.ws.send(payload);
+    try {
+      conn.ws.send(payload, (err) => {
+        if (err) {
+          removeDeadClient(conn);
+        }
+      });
+    } catch {
+      removeDeadClient(conn);
+    }
   }
 }
 function purgeExpiredMessages() {
@@ -458,7 +867,11 @@ function purgeExpiredMessages() {
   return { removedCount: expiredIds.length, freedBytes };
 }
 setInterval(() => {
-  purgeExpiredMessages();
+  try {
+    purgeExpiredMessages();
+  } catch (err) {
+    console.error("Howl expiry sweeper error:", err);
+  }
 }, 5e3);
 function sanitizeOriginalFilename(raw) {
   const base = path.basename(raw || "file").replace(/[^\w.\-() ]+/g, "_").trim();
@@ -478,29 +891,61 @@ var upload = multer({
   storage: uploadStorage,
   limits: {
     fileSize: 25 * 1024 * 1024,
-    // 25 MB per file
+    // 25 MB per chat attachment
+    files: 1
+  }
+});
+var installerUploadStorage = multer.diskStorage({
+  destination: (_req, _file, cb) => {
+    cb(null, INSTALLERS_DIR);
+  },
+  filename: (_req, _file, cb) => {
+    cb(null, `upload-${crypto.randomUUID()}.tmp`);
+  }
+});
+var installerUpload = multer({
+  storage: installerUploadStorage,
+  limits: {
+    fileSize: 220 * 1024 * 1024,
+    // 220 MB max for Windows 11 Electron EXE
     files: 1
   }
 });
 var app = express();
 app.disable("x-powered-by");
 app.use(express.json({ limit: "1mb" }));
-var NATIVE_APP_ORIGINS = /* @__PURE__ */ new Set([
-  "http://localhost",
-  "https://localhost",
-  "capacitor://localhost"
-]);
+function isAllowedCorsOrigin(origin) {
+  if (origin === "http://localhost" || origin === "https://localhost" || origin === "capacitor://localhost" || origin === "ionic://localhost") {
+    return true;
+  }
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:" && parsed.protocol !== "capacitor:") {
+      return false;
+    }
+    const host = parsed.hostname.toLowerCase();
+    return host === "localhost" || host === "127.0.0.1" || host.endsWith(".local") || isPrivateIp(host);
+  } catch {
+    return false;
+  }
+}
 app.use((req, res, next) => {
   const origin = req.headers.origin;
-  if (origin && NATIVE_APP_ORIGINS.has(origin)) {
+  if (origin && isAllowedCorsOrigin(origin)) {
     res.setHeader("Access-Control-Allow-Origin", origin);
-    res.setHeader("Vary", "Origin");
+    res.setHeader("Vary", "Origin, Access-Control-Request-Private-Network");
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type");
+    res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type, X-HTTP-Method-Override");
+    res.setHeader("Access-Control-Allow-Private-Network", "true");
+    res.setHeader("Access-Control-Max-Age", "86400");
     if (req.method === "OPTIONS") {
       res.status(204).end();
       return;
     }
+  }
+  const override = String(req.headers["x-http-method-override"] || "").toUpperCase();
+  if (req.method === "POST" && override === "PATCH") {
+    req.method = "PATCH";
   }
   next();
 });
@@ -536,6 +981,7 @@ app.get("/api/auth/status", (req, res) => {
     setupRequired,
     householdName: state.householdName,
     network: getNetworkInfo(req),
+    installers: getStandaloneInstallersInfo(),
     existingMemberNames: state.members.map((m) => m.name)
   };
   res.json(response);
@@ -641,7 +1087,8 @@ app.get("/api/state", requireAuth, (req, res) => {
     members: getPublicMembers(),
     channels: getVisibleChannels(req.memberId),
     storage: computeStorageStats(),
-    network: getNetworkInfo(req)
+    network: getNetworkInfo(req),
+    installers: getStandaloneInstallersInfo(true)
   };
   res.json(response);
 });
@@ -881,6 +1328,39 @@ app.post(
     res.status(201).json({ message: publicMsg, channel });
   }
 );
+app.patch("/api/messages/:id", requireAuth, (req, res) => {
+  const msg = state.messages.find((m) => m.id === req.params.id);
+  if (!msg) {
+    res.status(404).json({ error: "Message not found." });
+    return;
+  }
+  const channel = state.channels.find((c) => c.id === msg.channelId);
+  if (!channel || !canAccessChannel(channel, req.memberId)) {
+    res.status(403).json({ error: "Access denied." });
+    return;
+  }
+  if (msg.senderId !== req.memberId) {
+    res.status(403).json({ error: "You can only edit your own messages." });
+    return;
+  }
+  const text = typeof req.body?.text === "string" ? req.body.text.trim() : "";
+  if (text.length > 4e3) {
+    res.status(400).json({ error: "Message must be 4000 characters or fewer." });
+    return;
+  }
+  if (!text && !msg.attachment) {
+    res.status(400).json({ error: "Message text cannot be empty." });
+    return;
+  }
+  msg.text = text;
+  msg.editedAt = Date.now();
+  refreshChannelPreview(channel);
+  saveState(state);
+  const publicMsg = toPublicMessage(msg);
+  const recipients = channel.type === "dm" ? channel.participantIds : void 0;
+  broadcastEvent({ type: "message:updated", message: publicMsg, channel }, recipients);
+  res.json({ message: publicMsg, channel });
+});
 app.delete("/api/messages/:id", requireAuth, (req, res) => {
   const idx = state.messages.findIndex((m) => m.id === req.params.id);
   if (idx === -1) {
@@ -932,7 +1412,8 @@ app.get("/api/files/:id", (req, res) => {
   }
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Cache-Control", "private, max-age=3600");
-  const forceDownload = req.query.download === "1" || !msg.attachment.isImage;
+  const isInlineAudio = (msg.attachment.mimeType || "").toLowerCase().startsWith("audio/");
+  const forceDownload = req.query.download === "1" || !msg.attachment.isImage && !isInlineAudio;
   const safeFileName = msg.attachment.originalName.replace(/["\\\r\n]/g, "_");
   if (forceDownload) {
     res.setHeader("Content-Security-Policy", "sandbox");
@@ -1072,10 +1553,229 @@ app.get("/api/install/ca-cert", (_req, res) => {
   res.setHeader("Content-Disposition", 'attachment; filename="Howl-Home-RootCA.crt"');
   res.sendFile(resolvedCa);
 });
+app.get("/api/install/catalog", (_req, res) => {
+  res.json({ installers: getStandaloneInstallersInfo() });
+});
+app.patch("/api/install/config", requireAuth, (req, res) => {
+  if (ENV_RELEASES_REPO) {
+    res.status(400).json({
+      error: "GitHub Releases repository is locked via HOWL_RELEASES_REPO in server environment."
+    });
+    return;
+  }
+  const rawRepo = typeof req.body?.githubRepo === "string" ? req.body.githubRepo.trim() : "";
+  if (!rawRepo) {
+    state.githubRepo = "";
+    saveState(state);
+    const installers2 = getStandaloneInstallersInfo(true);
+    broadcastEvent({ type: "installers:updated", installers: installers2 });
+    res.json({ installers: installers2 });
+    return;
+  }
+  const normalized = normalizeGithubRepoSlug(rawRepo);
+  if (!normalized) {
+    res.status(400).json({
+      error: "Enter a valid GitHub repository like username/howl or paste its GitHub URL."
+    });
+    return;
+  }
+  state.githubRepo = normalized;
+  saveState(state);
+  const installers = getStandaloneInstallersInfo(true);
+  broadcastEvent({ type: "installers:updated", installers });
+  res.json({ installers });
+});
+app.get("/api/install/windows-kit", (req, res) => {
+  const authHeader = req.headers.authorization || "";
+  const bearerValid = authHeader.startsWith("Bearer ") ? verifySessionToken(authHeader.slice(7).trim()) !== null : false;
+  const ft = typeof req.query.ft === "string" ? req.query.ft : void 0;
+  const tokenValid = verifyFileToken("windows-kit", ft);
+  if (!bearerValid && !tokenValid) {
+    res.status(401).json({ error: "Household unlock required to download the Windows 11 Kit." });
+    return;
+  }
+  try {
+    const { projectRoot, entries, missingFiles } = collectSafeProjectFilesForKit();
+    if (missingFiles.length > 0) {
+      res.status(503).json({
+        error: `This Howl server instance is missing source files required to package the Windows 11 Kit (${missingFiles.slice(0, 5).join(", ")}). Download the fresh Windows 11 Kit from the live Howl web preview instead of an older installed .exe.`,
+        missingFiles
+      });
+      return;
+    }
+    const rootPrefix = "Howl-Windows11-Kit";
+    const scripts = buildWindowsLauncherScripts(state.householdName);
+    entries.push({
+      name: `${rootPrefix}/Start-Howl-Windows11.bat`,
+      data: Buffer.from(scripts.batContent, "utf-8")
+    });
+    entries.push({
+      name: `${rootPrefix}/Start-Howl-Windows11.ps1`,
+      data: Buffer.from(scripts.ps1Content, "utf-8")
+    });
+    const kitScriptsDir = path.resolve(projectRoot, "scripts");
+    const menuBatPath = path.resolve(kitScriptsDir, "Build-Howl-Apps.bat");
+    if (menuBatPath.startsWith(kitScriptsDir + path.sep) && fs.existsSync(menuBatPath)) {
+      entries.push({
+        name: `${rootPrefix}/Build-Howl-Apps.bat`,
+        data: fs.readFileSync(menuBatPath)
+      });
+    }
+    const readmeText = [
+      "========================================================================",
+      "  HOWL \u2014 Private Home Family Messenger (Windows 11 Standalone Kit)",
+      "========================================================================",
+      "",
+      "QUICK START (No terminal commands needed):",
+      "",
+      "  1. Extract this entire ZIP folder anywhere on your Windows 11 PC",
+      "     (for example: C:\\Users\\YourName\\Desktop\\Howl-Windows11-Kit).",
+      "  2. Make sure Node.js 20+ is installed (https://nodejs.org).",
+      "  3. Choose one of the double-click launchers right in this folder:",
+      "",
+      "     * Double-click Build-Howl-Apps.bat",
+      "       -> Builds standalone Howl-Windows11-Setup.exe (with embedded",
+      "          home server + system tray) and/or Howl-Android.apk into",
+      "          the .\\release\\ folder.",
+      "",
+      "     * Double-click Start-Howl-Windows11.bat",
+      "       -> Launches Howl privately on your home Wi-Fi right now with",
+      "          automatic Local HTTPS, Private-Wi-Fi Firewall setup, and a",
+      "          scannable QR code for family Android phones.",
+      "",
+      "ZERO-SETUP CLOUD BUILD OPTION:",
+      "  Push this folder to a GitHub repository and run the included",
+      '  "Build Standalone Apps" GitHub Action. It automatically publishes',
+      "  direct-download Howl-Android.apk and Howl-Windows11-Setup.exe files",
+      "  to your GitHub Releases page (no Android Studio required!).",
+      ""
+    ].join("\r\n");
+    entries.push({
+      name: `${rootPrefix}/README-START-HERE.txt`,
+      data: Buffer.from(readmeText, "utf-8")
+    });
+    const zipBuffer = createZipBuffer(entries);
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Content-Type", "application/zip");
+    res.setHeader("Content-Disposition", 'attachment; filename="Howl-Windows11-Kit.zip"');
+    res.setHeader("Content-Length", String(zipBuffer.length));
+    res.send(zipBuffer);
+  } catch (err) {
+    console.error("Failed to generate Windows 11 Kit ZIP:", err);
+    res.status(500).json({ error: "Could not package the Windows 11 Kit." });
+  }
+});
+app.get("/api/install/package/:kind", (req, res) => {
+  const kind = req.params.kind;
+  if (kind !== "android-apk" && kind !== "windows-exe") {
+    res.status(404).json({ error: "Unknown installer package." });
+    return;
+  }
+  const found = resolveLocalInstallerFile(kind);
+  if (!found) {
+    res.status(404).json({ error: "This installer is not hosted on the home server yet." });
+    return;
+  }
+  const safeName = found.filename.replace(/["\\\r\n]/g, "_");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Cache-Control", "no-cache");
+  res.setHeader(
+    "Content-Type",
+    kind === "android-apk" ? "application/vnd.android.package-archive" : "application/octet-stream"
+  );
+  res.setHeader("Content-Disposition", `attachment; filename="${safeName}"`);
+  res.sendFile(found.filePath);
+});
+app.post(
+  "/api/install/package/:kind",
+  requireAuth,
+  (req, res, next) => {
+    const kind = req.params.kind;
+    if (kind !== "android-apk" && kind !== "windows-exe") {
+      res.status(400).json({ error: "Invalid installer target." });
+      return;
+    }
+    installerUpload.single("file")(req, res, (err) => {
+      if (err) {
+        const msg = err instanceof multer.MulterError && err.code === "LIMIT_FILE_SIZE" ? "Installer file exceeds the 220 MB upload limit." : "Installer upload failed. Please try again.";
+        res.status(400).json({ error: msg });
+        return;
+      }
+      next();
+    });
+  },
+  (req, res) => {
+    const kind = req.params.kind;
+    const file = req.file;
+    if (!file) {
+      res.status(400).json({ error: "No installer file provided." });
+      return;
+    }
+    const tmpPath = path.resolve(INSTALLERS_DIR, file.filename);
+    const cleanupTmp = () => {
+      if (tmpPath.startsWith(INSTALLERS_DIR + path.sep) && fs.existsSync(tmpPath)) {
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {
+        }
+      }
+    };
+    const expectedExt = kind === "android-apk" ? ".apk" : ".exe";
+    const actualExt = path.extname(file.originalname || "").toLowerCase();
+    if (actualExt !== expectedExt) {
+      cleanupTmp();
+      res.status(400).json({
+        error: kind === "android-apk" ? "Please upload a valid Android .apk file." : "Please upload a valid Windows 11 .exe installer file."
+      });
+      return;
+    }
+    if (kind === "android-apk" && file.size > 80 * 1024 * 1024) {
+      cleanupTmp();
+      res.status(400).json({ error: "Android APK exceeds the 80 MB limit." });
+      return;
+    }
+    const destPath = path.resolve(INSTALLERS_DIR, INSTALLER_TARGET_FILENAMES[kind]);
+    if (!tmpPath.startsWith(INSTALLERS_DIR + path.sep) || !destPath.startsWith(INSTALLERS_DIR + path.sep)) {
+      cleanupTmp();
+      res.status(400).json({ error: "Invalid destination path." });
+      return;
+    }
+    try {
+      fs.renameSync(tmpPath, destPath);
+    } catch {
+      cleanupTmp();
+      res.status(500).json({ error: "Could not save uploaded installer on disk." });
+      return;
+    }
+    const installers = getStandaloneInstallersInfo(true);
+    broadcastEvent({ type: "installers:updated", installers });
+    res.status(201).json({ installers });
+  }
+);
+app.delete("/api/install/package/:kind", requireAuth, (req, res) => {
+  const kind = req.params.kind;
+  if (kind !== "android-apk" && kind !== "windows-exe") {
+    res.status(400).json({ error: "Invalid installer target." });
+    return;
+  }
+  const destPath = path.resolve(INSTALLERS_DIR, INSTALLER_TARGET_FILENAMES[kind]);
+  if (destPath.startsWith(INSTALLERS_DIR + path.sep) && fs.existsSync(destPath)) {
+    try {
+      fs.unlinkSync(destPath);
+    } catch {
+      res.status(500).json({ error: "Could not remove hosted installer." });
+      return;
+    }
+  }
+  const installers = getStandaloneInstallersInfo(true);
+  broadcastEvent({ type: "installers:updated", installers });
+  res.json({ installers });
+});
 app.get("/api/install/build-script", requireAuth, (req, res) => {
-  const target = req.query.target === "android-apk" ? "android-apk" : "windows-exe";
+  const target = req.query.target === "android-apk" ? "android-apk" : req.query.target === "menu-bat" ? "menu-bat" : "windows-exe";
   const scriptsDir = path.resolve(__dirname, "scripts");
-  const filename = target === "android-apk" ? "Build-Howl-Android-APK.ps1" : "Build-Howl-Windows-EXE.ps1";
+  const filename = target === "android-apk" ? "Build-Howl-Android-APK.ps1" : target === "menu-bat" ? "Build-Howl-Apps.bat" : "Build-Howl-Windows-EXE.ps1";
   const resolved = path.resolve(scriptsDir, filename);
   if (!resolved.startsWith(scriptsDir + path.sep) || !fs.existsSync(resolved)) {
     res.status(404).json({ error: "Build script not found." });
@@ -1086,60 +1786,64 @@ app.get("/api/install/build-script", requireAuth, (req, res) => {
   res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
   res.sendFile(resolved);
 });
-app.get("/api/install/windows-script", requireAuth, (req, res) => {
-  const format = req.query.format === "bat" ? "bat" : "ps1";
-  const safeHousehold = state.householdName.replace(/[`$"\\]/g, "").slice(0, 40) || "Our Home";
-  if (format === "bat") {
-    const batContent = [
-      "@echo off",
-      "title Howl Home Family Server (Windows 11 - Local HTTPS)",
-      "echo ==============================================================",
-      `echo   Howl - Private Home Network Messenger (${safeHousehold})`,
-      "echo ==============================================================",
-      "echo.",
-      'if exist "%~dp0Start-Howl-Windows11.ps1" (',
-      "  echo Launching PowerShell setup with automatic Local HTTPS and QR code...",
-      '  powershell -ExecutionPolicy Bypass -File "%~dp0Start-Howl-Windows11.ps1"',
-      "  pause",
-      "  exit /b %errorlevel%",
-      ")",
-      'cd /d "%~dp0"',
-      "if not exist package.json (",
-      "  echo Could not find package.json in this folder.",
-      "  echo Place this launcher inside your exported Howl project folder next to package.json and double-click again.",
-      "  pause",
-      "  exit /b 1",
-      ")",
-      "where node >nul 2>nul",
-      "if errorlevel 1 (",
-      "  echo Node.js 20+ is required. Download from https://nodejs.org",
-      "  pause",
-      "  exit /b 1",
-      ")",
-      "set LAN_ONLY_MODE=true",
-      `set PORT=${PORT}`,
-      "if exist certs\\howl-lan.pem if exist certs\\howl-lan-key.pem (",
-      "  set ENABLE_LOCAL_HTTPS=true",
-      ")",
-      "if not exist node_modules (",
-      "  echo Installing dependencies...",
-      "  call npm install",
-      ")",
-      "echo Building Howl Android & Windows 11 PWA...",
-      "call npm run build",
-      "echo.",
-      "echo Starting Howl strictly on your home Wi-Fi network (LAN_ONLY_MODE=true)...",
-      "set NODE_ENV=production",
-      "npx tsx server.ts",
-      "pause"
-    ].join("\r\n");
-    res.setHeader("Content-Type", "text/plain; charset=utf-8");
-    res.setHeader("Content-Disposition", 'attachment; filename="Start-Howl-Windows11.bat"');
-    res.send(batContent);
-    return;
-  }
+function buildWindowsLauncherScripts(householdName) {
+  const safeHousehold = householdName.replace(/[`$"\\]/g, "").slice(0, 40) || "Our Home";
+  const batContent = [
+    "@echo off",
+    "title Howl Home Family Server (Windows 11 - Local HTTPS)",
+    "echo ==============================================================",
+    `echo   Howl - Private Home Network Messenger (${safeHousehold})`,
+    "echo ==============================================================",
+    "echo.",
+    'if exist "%~dp0Start-Howl-Windows11.ps1" (',
+    "  echo Launching PowerShell setup with automatic Local HTTPS and QR code...",
+    '  powershell -ExecutionPolicy Bypass -File "%~dp0Start-Howl-Windows11.ps1"',
+    "  pause",
+    "  exit /b %errorlevel%",
+    ")",
+    'cd /d "%~dp0"',
+    "if not exist package.json (",
+    "  echo Could not find package.json in this folder.",
+    "  echo Place this launcher inside your exported Howl project folder next to package.json and double-click again.",
+    "  pause",
+    "  exit /b 1",
+    ")",
+    "where node >nul 2>nul",
+    "if errorlevel 1 (",
+    "  echo Node.js 20+ is required. Download from https://nodejs.org",
+    "  pause",
+    "  exit /b 1",
+    ")",
+    "set LAN_ONLY_MODE=true",
+    `set PORT=${PORT}`,
+    "if exist certs\\howl-lan.pem if exist certs\\howl-lan-key.pem (",
+    "  set ENABLE_LOCAL_HTTPS=true",
+    ")",
+    "if not exist node_modules\\.bin\\vite.cmd (",
+    "  echo Installing dependencies...",
+    "  call npm install --no-audit --no-fund",
+    "  if errorlevel 1 call npm install --legacy-peer-deps --no-audit --no-fund",
+    "  if errorlevel 1 (",
+    "    echo [ERROR] npm install failed.",
+    "    pause",
+    "    exit /b 1",
+    "  )",
+    ")",
+    "echo Building Howl Android & Windows 11 PWA...",
+    "call npm run build",
+    "if errorlevel 1 (",
+    "  echo [ERROR] Build failed.",
+    "  pause",
+    "  exit /b 1",
+    ")",
+    "echo.",
+    "echo Starting Howl strictly on your home Wi-Fi network (LAN_ONLY_MODE=true)...",
+    "set NODE_ENV=production",
+    "npx tsx server.ts",
+    "pause"
+  ].join("\r\n");
   const ps1Content = [
-    "# Howl \u2014 Windows 11 Private Home Server Installer & Launcher (Auto Local HTTPS + QR)",
+    "# Howl - Windows 11 Private Home Server Installer & Launcher (Auto Local HTTPS + QR)",
     `# Household: ${safeHousehold}`,
     "# Run in PowerShell from the Howl project folder:",
     "#   powershell -ExecutionPolicy Bypass -File .\\Start-Howl-Windows11.ps1",
@@ -1244,13 +1948,22 @@ app.get("/api/install/windows-script", requireAuth, (req, res) => {
     '  $env:ENABLE_LOCAL_HTTPS = "false"',
     "}",
     "",
-    'if (-not (Test-Path "node_modules")) {',
+    'if (-not (Test-Path "node_modules\\.bin\\vite.cmd")) {',
     '  Write-Host "Installing dependencies..."',
-    "  npm install",
+    "  $global:LASTEXITCODE = 0",
+    "  npm install --no-audit --no-fund",
+    "  if ($LASTEXITCODE -ne 0) {",
+    '    Write-Host "Retrying npm install with --legacy-peer-deps..." -ForegroundColor Yellow',
+    "    $global:LASTEXITCODE = 0",
+    "    npm install --legacy-peer-deps --no-audit --no-fund",
+    '    if ($LASTEXITCODE -ne 0) { Write-Host "[ERROR] npm install failed." -ForegroundColor Red; exit $LASTEXITCODE }',
+    "  }",
     "}",
     "",
     'Write-Host "Building Howl Android & Windows 11 PWA..."',
+    "$global:LASTEXITCODE = 0",
     "npm run build",
+    'if ($LASTEXITCODE -ne 0) { Write-Host "[ERROR] npm run build failed." -ForegroundColor Red; exit $LASTEXITCODE }',
     "",
     '$scheme = if ($httpsReady) { "https" } else { "http" }',
     'Write-Host ""',
@@ -1266,48 +1979,128 @@ app.get("/api/install/windows-script", requireAuth, (req, res) => {
     "",
     "npx tsx server.ts"
   ].join("\r\n");
-  res.setHeader("Content-Type", "text/plain; charset=utf-8");
-  res.setHeader("Content-Disposition", 'attachment; filename="Start-Howl-Windows11.ps1"');
-  res.send(ps1Content);
-});
-var server = LOCAL_HTTPS_CREDS ? https.createServer(LOCAL_HTTPS_CREDS, app) : http.createServer(app);
-var wss = new WebSocketServer({ noServer: true });
-server.on("upgrade", (request, socket, head) => {
-  const url = new URL(request.url || "/", `http://${request.headers.host || "localhost"}`);
-  if (url.pathname !== "/ws") {
-    if (IS_PROD) {
-      socket.destroy();
-    }
+  return { batContent, ps1Content };
+}
+app.get("/api/install/windows-script", requireAuth, (req, res) => {
+  const format = req.query.format === "bat" ? "bat" : "ps1";
+  const scripts = buildWindowsLauncherScripts(state.householdName);
+  if (format === "bat") {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.setHeader("Content-Disposition", 'attachment; filename="Start-Howl-Windows11.bat"');
+    res.send(scripts.batContent);
     return;
   }
-  if (LAN_ONLY_MODE) {
-    const ip = normalizeIp(request.socket.remoteAddress);
-    if (!isPrivateIp(ip)) {
-      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
-      socket.destroy();
-      return;
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Content-Type", "text/plain; charset=utf-8");
+  res.setHeader("Content-Disposition", 'attachment; filename="Start-Howl-Windows11.ps1"');
+  res.send(scripts.ps1Content);
+});
+app.use(
+  (err, _req, res, _next) => {
+    console.error("Howl Express route error:", err);
+    if (!res.headersSent) {
+      res.status(500).json({ error: "Internal home server error. Please try again." });
     }
   }
-  wss.handleUpgrade(request, socket, head, (ws) => {
-    wss.emit("connection", ws, request);
+);
+var server = LOCAL_HTTPS_CREDS ? https.createServer(LOCAL_HTTPS_CREDS, app) : http.createServer(app);
+var wss = new WebSocketServer({ noServer: true });
+server.on("error", (err) => {
+  console.error("Howl HTTP/HTTPS server error:", err);
+});
+wss.on("error", (err) => {
+  console.error("Howl WebSocket server error:", err);
+});
+setInterval(() => {
+  let prunedAny = false;
+  for (const conn of Array.from(activeClients)) {
+    if (!conn.isAlive) {
+      removeDeadClient(conn);
+      prunedAny = true;
+      continue;
+    }
+    conn.isAlive = false;
+    try {
+      if (conn.ws.readyState === 1) {
+        conn.ws.ping();
+      }
+    } catch {
+      removeDeadClient(conn);
+      prunedAny = true;
+    }
+  }
+  if (prunedAny) {
+    broadcastEvent({ type: "presence:update", members: getPublicMembers() });
+  }
+}, 2e4);
+server.on("upgrade", (request, socket, head) => {
+  socket.on("error", () => {
+    try {
+      socket.destroy();
+    } catch {
+    }
   });
+  try {
+    const url = new URL(request.url || "/", `http://${request.headers.host || "localhost"}`);
+    if (url.pathname !== "/ws") {
+      if (IS_PROD) {
+        socket.destroy();
+      }
+      return;
+    }
+    if (LAN_ONLY_MODE) {
+      const ip = normalizeIp(request.socket.remoteAddress);
+      if (!isPrivateIp(ip)) {
+        socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+    }
+    wss.handleUpgrade(request, socket, head, (ws) => {
+      wss.emit("connection", ws, request);
+    });
+  } catch {
+    try {
+      socket.destroy();
+    } catch {
+    }
+  }
 });
 wss.on("connection", (ws) => {
-  const conn = { ws, memberId: null };
+  const conn = { ws, memberId: null, isAlive: true };
   activeClients.add(conn);
+  ws.on("pong", () => {
+    conn.isAlive = true;
+  });
+  ws.on("error", (err) => {
+    console.warn("Howl client WebSocket error (isolated):", err?.message || err);
+    clearTimeout(authTimeout);
+    removeDeadClient(conn);
+    broadcastEvent({ type: "presence:update", members: getPublicMembers() });
+  });
   const authTimeout = setTimeout(() => {
     if (!conn.memberId && ws.readyState === 1) {
       ws.close(4001, "Authentication timeout");
     }
   }, 1e4);
   ws.on("message", (raw) => {
+    conn.isAlive = true;
     try {
       const data = JSON.parse(raw.toString("utf-8"));
+      if (data.type === "ping") {
+        if (ws.readyState === 1) {
+          ws.send(JSON.stringify({ type: "pong" }), () => {
+          });
+        }
+        return;
+      }
       if (data.type === "auth") {
         const token = typeof data.token === "string" ? data.token : "";
         const payload = verifySessionToken(token);
         if (!payload) {
-          ws.send(JSON.stringify({ type: "auth:error", message: "Invalid session" }));
+          ws.send(JSON.stringify({ type: "auth:error", message: "Invalid session" }), () => {
+          });
           ws.close(4002, "Invalid session");
           return;
         }
@@ -1317,7 +2110,8 @@ wss.on("connection", (ws) => {
         if (member) {
           member.lastSeenAt = Date.now();
         }
-        ws.send(JSON.stringify({ type: "auth:ok", memberId: payload.memberId }));
+        ws.send(JSON.stringify({ type: "auth:ok", memberId: payload.memberId }), () => {
+        });
         broadcastEvent({ type: "presence:update", members: getPublicMembers() });
         return;
       }
@@ -1356,6 +2150,15 @@ wss.on("connection", (ws) => {
     }
   });
 });
+if (!globalThis.__howlProcessGuardsAttached) {
+  globalThis.__howlProcessGuardsAttached = true;
+  process.on("uncaughtException", (err) => {
+    console.error("Howl uncaught exception (recovered):", err);
+  });
+  process.on("unhandledRejection", (reason) => {
+    console.error("Howl unhandled rejection (recovered):", reason);
+  });
+}
 async function startServer() {
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import("vite");

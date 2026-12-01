@@ -10,6 +10,11 @@ const config = {
     allowMixedContent: true,
     backgroundColor: '#0E1311',
   },
+  plugins: {
+    SystemBars: {
+      insetsHandling: 'disable',
+    },
+  },
 } as const;
 
 export default config;

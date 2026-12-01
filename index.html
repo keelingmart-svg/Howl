@@ -2,7 +2,10 @@
 <html lang="en" class="dark" data-theme="midnight-forest" data-faction="rebel" data-scanlines="true" data-aurebesh-color="amber">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
+    />
     <title>Howl — Private Home Family Messenger</title>
     <meta
       name="description"
@@ -61,6 +64,17 @@
           var key = preset === 'datapad' ? 'datapad:' + faction + ':' + mode : preset + ':' + mode;
           var meta = document.querySelector('meta[name="theme-color"]');
           if (meta) meta.setAttribute('content', colors[key] || '#0E1311');
+
+          var isAndroidWebView = /;\s*wv\)/i.test(navigator.userAgent || '') || Boolean(window.Capacitor);
+          if (!isAndroidWebView) {
+            var vp = document.querySelector('meta[name="viewport"]');
+            if (vp) {
+              vp.setAttribute(
+                'content',
+                'width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content',
+              );
+            }
+          }
         } catch (e) {}
 
         // Capture native PWA install prompt immediately at page boot before React mounts

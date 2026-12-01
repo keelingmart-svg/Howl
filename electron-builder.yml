@@ -7,12 +7,27 @@ files:
   - dist/**/*
   - dist-electron/**/*
   - electron/**/*
-  - public/pwa-512x512.png
+  - src/**/*
+  - public/**/*
+  - "!public/assets/aistudio/**/*"
   - scripts/**/*
+  - .github/workflows/**/*
   - package.json
+  - tsconfig.json
+  - vite.config.ts
+  - index.html
+  - server.ts
+  - metadata.json
+  - firebase-applet-config.json
+  - capacitor.config.ts
+  - electron-builder.yml
+  - .env.example
+  - .gitignore
 asar: true
+npmRebuild: false
 win:
   icon: public/pwa-512x512.png
+  forceCodeSigning: false
   target:
     - target: nsis
       arch:

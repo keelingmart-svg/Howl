@@ -1,0 +1,493 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidHash(val) {
+      return val is string && val.size() == 64 && val.matches('^[a-f0-9]{64}$');
+    }
+
+    function isValidTone(tone) {
+      return tone in ['pine', 'ochre', 'plum', 'slate', 'moss', 'berry'];
+    }
+
+    function isValidTtl(ttl) {
+      return ttl in [0, 60, 3600, 86400, 604800];
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && (
+        ('firebase' in request.auth.token && request.auth.token.firebase.sign_in_provider == 'anonymous')
+        || ('email_verified' in request.auth.token && request.auth.token.email_verified == true)
+      );
+    }
+
+    function isOwner(uid) {
+      return isVerified() && request.auth.uid == uid;
+    }
+
+    function isHouseholdMember(householdId) {
+      return isVerified()
+        && exists(/databases/$(database)/documents/households/$(householdId)/members/$(request.auth.uid));
+    }
+
+    function isHouseholdMemberAfter(householdId) {
+      return isVerified()
+        && existsAfter(/databases/$(database)/documents/households/$(householdId)/members/$(request.auth.uid));
+    }
+
+    function isHouseholdOwner(householdId) {
+      return isHouseholdMember(householdId)
+        && get(/databases/$(database)/documents/households/$(householdId)/members/$(request.auth.uid)).data.role == 'owner';
+    }
+
+    // --- Validation Blueprints (Anti-Update-Gap) ---
+    function isValidUserProfile(data, uid) {
+      return data.keys().hasAll(['uid', 'activeHouseholdId', 'displayName', 'tone', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'activeHouseholdId', 'displayName', 'tone', 'updatedAt'])
+        && data.uid is string && data.uid == uid && data.uid == request.auth.uid
+        && data.activeHouseholdId is string && data.activeHouseholdId.size() <= 128
+        && (data.activeHouseholdId == '' || isValidId(data.activeHouseholdId))
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 32
+        && isValidTone(data.tone)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidHousehold(data, householdId) {
+      return data.keys().hasAll(['id', 'name', 'ownerId', 'passcodeHash', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'name', 'ownerId', 'passcodeHash', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == householdId && isValidId(data.id)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 48
+        && data.ownerId is string && isValidId(data.ownerId)
+        && isValidHash(data.passcodeHash)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMember(data, householdId, memberId) {
+      return data.keys().hasAll([
+          'id', 'householdId', 'name', 'tone', 'role',
+          'joinProof', 'online', 'joinedAt', 'lastSeenAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'householdId', 'name', 'tone', 'role',
+          'joinProof', 'online', 'joinedAt', 'lastSeenAt', 'updatedAt'
+        ])
+        && data.id is string && data.id == memberId && isValidId(data.id)
+        && data.householdId is string && data.householdId == householdId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 32
+        && isValidTone(data.tone)
+        && data.role in ['owner', 'member']
+        && isValidHash(data.joinProof)
+        && data.online is bool
+        && data.joinedAt is timestamp
+        && data.lastSeenAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidParticipantList(listVal, channelType) {
+      return listVal is list
+        && (
+          (channelType != 'dm' && listVal.size() == 0)
+          || (
+            channelType == 'dm'
+            && listVal.size() == 2
+            && listVal[0] is string && isValidId(listVal[0])
+            && listVal[1] is string && isValidId(listVal[1])
+          )
+        );
+    }
+
+    function isValidChannel(data, householdId, channelId) {
+      return data.keys().hasAll([
+          'id', 'householdId', 'type', 'name', 'description',
+          'defaultTtlSeconds', 'participantIds', 'createdBy',
+          'createdAt', 'updatedAt', 'lastMessageAt',
+          'lastMessagePreview', 'lastSenderName', 'isSystem'
+        ])
+        && data.keys().hasOnly([
+          'id', 'householdId', 'type', 'name', 'description',
+          'defaultTtlSeconds', 'participantIds', 'createdBy',
+          'createdAt', 'updatedAt', 'lastMessageAt',
+          'lastMessagePreview', 'lastSenderName', 'isSystem'
+        ])
+        && data.id is string && data.id == channelId && isValidId(data.id)
+        && data.householdId is string && data.householdId == householdId
+        && data.type in ['group', 'room', 'dm']
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 48
+        && data.description is string && data.description.size() <= 200
+        && isValidTtl(data.defaultTtlSeconds)
+        && isValidParticipantList(data.participantIds, data.type)
+        && data.createdBy is string && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && data.lastMessageAt is timestamp
+        && data.lastMessagePreview is string && data.lastMessagePreview.size() <= 160
+        && data.lastSenderName is string && data.lastSenderName.size() <= 32
+        && data.isSystem is bool;
+    }
+
+    function isValidAttachmentMeta(att) {
+      return att == null
+        || (
+          att is map
+          && att.keys().hasAll(['id', 'originalName', 'mimeType', 'sizeBytes', 'isImage'])
+          && att.keys().hasOnly(['id', 'originalName', 'mimeType', 'sizeBytes', 'isImage'])
+          && att.id is string && isValidId(att.id)
+          && att.originalName is string && att.originalName.size() >= 1 && att.originalName.size() <= 160
+          && att.mimeType is string && att.mimeType.size() >= 3 && att.mimeType.size() <= 120
+          && att.sizeBytes is int && att.sizeBytes >= 0 && att.sizeBytes <= 700000
+          && att.isImage is bool
+        );
+    }
+
+    function isValidMessage(data, householdId, messageId) {
+      return data.keys().hasAll([
+          'id', 'householdId', 'channelId', 'senderId', 'senderName',
+          'senderTone', 'text', 'attachment', 'createdAt', 'updatedAt',
+          'editedAt', 'expiresAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'householdId', 'channelId', 'senderId', 'senderName',
+          'senderTone', 'text', 'attachment', 'createdAt', 'updatedAt',
+          'editedAt', 'expiresAt'
+        ])
+        && data.id is string && data.id == messageId && isValidId(data.id)
+        && data.householdId is string && data.householdId == householdId
+        && data.channelId is string && isValidId(data.channelId)
+        && data.senderId is string && isValidId(data.senderId)
+        && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 32
+        && isValidTone(data.senderTone)
+        && data.text is string && data.text.size() <= 4000
+        && isValidAttachmentMeta(data.attachment)
+        && (data.text.size() > 0 || data.attachment != null)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && (data.editedAt == null || data.editedAt is timestamp)
+        && (data.expiresAt == null || (data.expiresAt is int && data.expiresAt > 0));
+    }
+
+    function isValidAttachmentDoc(data, householdId, attachmentId) {
+      return data.keys().hasAll([
+          'id', 'householdId', 'channelId', 'senderId', 'originalName',
+          'mimeType', 'sizeBytes', 'isImage', 'dataUrl', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'householdId', 'channelId', 'senderId', 'originalName',
+          'mimeType', 'sizeBytes', 'isImage', 'dataUrl', 'createdAt'
+        ])
+        && data.id is string && data.id == attachmentId && isValidId(data.id)
+        && data.householdId is string && data.householdId == householdId
+        && data.channelId is string && isValidId(data.channelId)
+        && data.senderId is string && isValidId(data.senderId)
+        && data.originalName is string && data.originalName.size() >= 1 && data.originalName.size() <= 160
+        && data.mimeType is string && data.mimeType.size() >= 3 && data.mimeType.size() <= 120
+        && data.sizeBytes is int && data.sizeBytes >= 0 && data.sizeBytes <= 700000
+        && data.isImage is bool
+        && data.dataUrl is string && data.dataUrl.size() >= 10 && data.dataUrl.size() <= 680000
+        && data.createdAt is timestamp;
+    }
+
+    function isValidTypingState(data, householdId, memberId) {
+      return data.keys().hasAll(['memberId', 'householdId', 'channelId', 'memberName', 'isTyping', 'updatedAt'])
+        && data.keys().hasOnly(['memberId', 'householdId', 'channelId', 'memberName', 'isTyping', 'updatedAt'])
+        && data.memberId is string && data.memberId == memberId && data.memberId == request.auth.uid
+        && data.householdId is string && data.householdId == householdId
+        && data.channelId is string && isValidId(data.channelId)
+        && data.memberName is string && data.memberName.size() >= 1 && data.memberName.size() <= 32
+        && data.isTyping is bool
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    // 1. Private User Profile (PII Isolated, Owner-Only)
+    match /users/{uid} {
+      allow list: if false;
+      allow get: if isOwner(uid) && isValidId(uid);
+      allow create: if isOwner(uid)
+        && isValidId(uid)
+        && isValidUserProfile(incoming(), uid)
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(uid)
+        && isValidId(uid)
+        && isValidUserProfile(incoming(), uid)
+        && incoming().uid == existing().uid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['activeHouseholdId', 'displayName', 'tone', 'updatedAt']);
+      allow delete: if isOwner(uid) && isValidId(uid);
+    }
+
+    // 2. Household Root Document
+    match /households/{householdId} {
+      allow list: if false;
+      allow get: if isVerified() && isValidId(householdId) && isHouseholdMember(householdId);
+      allow create: if isVerified()
+        && isValidId(householdId)
+        && isValidHousehold(incoming(), householdId)
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && !exists(/databases/$(database)/documents/households/$(householdId))
+        && isHouseholdMemberAfter(householdId);
+      allow update: if isVerified()
+        && isValidId(householdId)
+        && isValidHousehold(incoming(), householdId)
+        && isHouseholdOwner(householdId)
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().passcodeHash == existing().passcodeHash
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt']);
+      allow delete: if false;
+
+      // 2a. Household Members (Master Gate Source of Truth)
+      match /members/{memberId} {
+        allow get: if isVerified()
+          && isValidId(householdId)
+          && isValidId(memberId)
+          && (memberId == request.auth.uid || isHouseholdMember(householdId));
+        allow list: if isVerified()
+          && isValidId(householdId)
+          && resource.data.householdId == householdId
+          && isHouseholdMember(householdId);
+        allow create: if isVerified()
+          && isValidId(householdId)
+          && isValidId(memberId)
+          && memberId == request.auth.uid
+          && isValidMember(incoming(), householdId, memberId)
+          && incoming().joinedAt == request.time
+          && incoming().lastSeenAt == request.time
+          && incoming().updatedAt == request.time
+          && (
+            // Branch 1: Atomic Owner Bootstrap during Household Creation
+            (
+              incoming().role == 'owner'
+              && !exists(/databases/$(database)/documents/households/$(householdId))
+              && existsAfter(/databases/$(database)/documents/households/$(householdId))
+              && getAfter(/databases/$(database)/documents/households/$(householdId)).data.ownerId == request.auth.uid
+              && incoming().joinProof == getAfter(/databases/$(database)/documents/households/$(householdId)).data.passcodeHash
+            )
+            ||
+            // Branch 2: Family Member Joining Existing Household with Verified Passcode Proof
+            (
+              incoming().role == 'member'
+              && exists(/databases/$(database)/documents/households/$(householdId))
+              && incoming().joinProof == get(/databases/$(database)/documents/households/$(householdId)).data.passcodeHash
+            )
+          );
+        allow update: if isVerified()
+          && isValidId(householdId)
+          && isValidId(memberId)
+          && isValidMember(incoming(), householdId, memberId)
+          && isHouseholdMember(householdId)
+          && memberId == request.auth.uid
+          && incoming().id == existing().id
+          && incoming().householdId == existing().householdId
+          && incoming().role == existing().role
+          && incoming().joinProof == existing().joinProof
+          && incoming().joinedAt == existing().joinedAt
+          && incoming().updatedAt == request.time
+          && incoming().lastSeenAt == request.time
+          && (
+            // Action: Update own presence status
+            incoming().diff(existing()).affectedKeys().hasOnly(['online', 'lastSeenAt', 'updatedAt'])
+            ||
+            // Action: Update own display profile and presence
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'tone', 'online', 'lastSeenAt', 'updatedAt'])
+          );
+        allow delete: if isVerified()
+          && isValidId(householdId)
+          && isValidId(memberId)
+          && (memberId == request.auth.uid || isHouseholdOwner(householdId));
+      }
+
+      // 2b. Household Channels
+      match /channels/{channelId} {
+        allow get: if isVerified()
+          && isValidId(householdId)
+          && isValidId(channelId)
+          && isHouseholdMember(householdId);
+        allow list: if isVerified()
+          && isValidId(householdId)
+          && resource.data.householdId == householdId
+          && isHouseholdMember(householdId);
+        allow create: if isVerified()
+          && isValidId(householdId)
+          && isValidId(channelId)
+          && isValidChannel(incoming(), householdId, channelId)
+          && incoming().createdBy == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && incoming().lastMessageAt == request.time
+          && (incoming().type != 'dm' || request.auth.uid in incoming().participantIds)
+          && (
+            (incoming().isSystem == false && isHouseholdMember(householdId))
+            || (channelId == 'family-hearth' && incoming().isSystem == true && isHouseholdMemberAfter(householdId))
+          );
+        allow update: if isVerified()
+          && isValidId(householdId)
+          && isValidId(channelId)
+          && isValidChannel(incoming(), householdId, channelId)
+          && isHouseholdMember(householdId)
+          && incoming().id == existing().id
+          && incoming().householdId == existing().householdId
+          && incoming().type == existing().type
+          && incoming().createdBy == existing().createdBy
+          && incoming().createdAt == existing().createdAt
+          && incoming().isSystem == existing().isSystem
+          && incoming().participantIds == existing().participantIds
+          && incoming().updatedAt == request.time
+          && (
+            // Action: Latest message preview update
+            (
+              incoming().lastMessageAt == request.time
+              && incoming().diff(existing()).affectedKeys().hasOnly(['lastMessageAt', 'lastMessagePreview', 'lastSenderName', 'updatedAt'])
+            )
+            ||
+            // Action: Room default TTL / description settings update
+            (
+              incoming().lastMessageAt == existing().lastMessageAt
+              && incoming().diff(existing()).affectedKeys().hasOnly(['defaultTtlSeconds', 'description', 'updatedAt'])
+            )
+          );
+        allow delete: if isVerified()
+          && isValidId(householdId)
+          && isValidId(channelId)
+          && isHouseholdMember(householdId)
+          && existing().isSystem == false
+          && (existing().createdBy == request.auth.uid || isHouseholdOwner(householdId));
+      }
+
+      // 2c. Household Messages
+      match /messages/{messageId} {
+        allow get: if isVerified()
+          && isValidId(householdId)
+          && isValidId(messageId)
+          && isHouseholdMember(householdId);
+        allow list: if isVerified()
+          && isValidId(householdId)
+          && resource.data.householdId == householdId
+          && isHouseholdMember(householdId);
+        allow create: if isVerified()
+          && isValidId(householdId)
+          && isValidId(messageId)
+          && isValidMessage(incoming(), householdId, messageId)
+          && incoming().senderId == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && incoming().editedAt == null
+          && isHouseholdMember(householdId)
+          && exists(/databases/$(database)/documents/households/$(householdId)/channels/$(incoming().channelId));
+        allow update: if isVerified()
+          && isValidId(householdId)
+          && isValidId(messageId)
+          && isValidMessage(incoming(), householdId, messageId)
+          && isHouseholdMember(householdId)
+          && existing().senderId == request.auth.uid
+          && incoming().id == existing().id
+          && incoming().householdId == existing().householdId
+          && incoming().channelId == existing().channelId
+          && incoming().senderId == existing().senderId
+          && incoming().senderName == existing().senderName
+          && incoming().senderTone == existing().senderTone
+          && incoming().attachment == existing().attachment
+          && incoming().createdAt == existing().createdAt
+          && incoming().expiresAt == existing().expiresAt
+          && incoming().updatedAt == request.time
+          && incoming().editedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['text', 'editedAt', 'updatedAt']);
+        allow delete: if isVerified()
+          && isValidId(householdId)
+          && isValidId(messageId)
+          && isHouseholdMember(householdId)
+          && (
+            existing().senderId == request.auth.uid
+            || isHouseholdOwner(householdId)
+            || (existing().expiresAt != null && existing().expiresAt <= request.time.toMillis())
+          );
+      }
+
+      // 2d. Household Attachments (Separated Compressed Media Payloads)
+      match /attachments/{attachmentId} {
+        allow get: if isVerified()
+          && isValidId(householdId)
+          && isValidId(attachmentId)
+          && isHouseholdMember(householdId);
+        allow list: if isVerified()
+          && isValidId(householdId)
+          && resource.data.householdId == householdId
+          && isHouseholdMember(householdId);
+        allow create: if isVerified()
+          && isValidId(householdId)
+          && isValidId(attachmentId)
+          && isValidAttachmentDoc(incoming(), householdId, attachmentId)
+          && incoming().senderId == request.auth.uid
+          && incoming().createdAt == request.time
+          && isHouseholdMember(householdId)
+          && exists(/databases/$(database)/documents/households/$(householdId)/channels/$(incoming().channelId));
+        allow update: if false;
+        allow delete: if isVerified()
+          && isValidId(householdId)
+          && isValidId(attachmentId)
+          && isHouseholdMember(householdId)
+          && (existing().senderId == request.auth.uid || isHouseholdOwner(householdId));
+      }
+
+      // 2e. Ephemeral Typing Indicators
+      match /typing/{memberId} {
+        allow get: if isVerified()
+          && isValidId(householdId)
+          && isValidId(memberId)
+          && isHouseholdMember(householdId);
+        allow list: if isVerified()
+          && isValidId(householdId)
+          && resource.data.householdId == householdId
+          && isHouseholdMember(householdId);
+        allow create: if isVerified()
+          && isValidId(householdId)
+          && isValidId(memberId)
+          && memberId == request.auth.uid
+          && isValidTypingState(incoming(), householdId, memberId)
+          && incoming().updatedAt == request.time
+          && isHouseholdMember(householdId);
+        allow update: if isVerified()
+          && isValidId(householdId)
+          && isValidId(memberId)
+          && memberId == request.auth.uid
+          && isValidTypingState(incoming(), householdId, memberId)
+          && incoming().memberId == existing().memberId
+          && incoming().householdId == existing().householdId
+          && incoming().updatedAt == request.time
+          && isHouseholdMember(householdId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['channelId', 'memberName', 'isTyping', 'updatedAt']);
+        allow delete: if isVerified()
+          && isValidId(householdId)
+          && isValidId(memberId)
+          && memberId == request.auth.uid
+          && isHouseholdMember(householdId);
+      }
+    }
+  }
+}

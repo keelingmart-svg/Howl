@@ -16,11 +16,50 @@ export interface DesktopHostBridge {
     dataDir: string;
   }>;
   openDataFolder: () => Promise<string>;
+  notify?: (payload: {
+    title: string;
+    body: string;
+    channelId?: string;
+    silent?: boolean;
+  }) => Promise<boolean>;
+  onNotificationClick?: (callback: (channelId: string) => void) => () => void;
+}
+
+export interface AndroidNativeBridge {
+  notify: (title: string, body: string, channelId: string) => void;
+  requestNotificationPermission: () => void;
+  getNotificationStatus: () => string;
+  consumePendingChannel: () => string;
+  getMicrophoneStatus?: () => string;
+  requestMicrophonePermission?: () => void;
+  saveFileFromBase64?: (fileName: string, mimeType: string, base64Data: string) => boolean;
+  saveFileFromUrl?: (fileName: string, mimeType: string, url: string) => boolean;
+  httpRequestAsync?: (
+    requestId: string,
+    method: string,
+    url: string,
+    headersJson: string,
+    bodyText: string,
+    timeoutMs: number,
+  ) => void;
+  uploadMultipartAsync?: (
+    requestId: string,
+    url: string,
+    authHeader: string,
+    fileName: string,
+    mimeType: string,
+    base64Data: string,
+    textField: string,
+    ttlSeconds: string,
+    timeoutMs: number,
+  ) => void;
 }
 
 declare global {
   interface Window {
     howlDesktop?: DesktopHostBridge;
+    HowlAndroid?: AndroidNativeBridge;
+    __howlNativeHttpResolve?: (requestId: string, rawJson: string) => void;
     Capacitor?: {
       isNativePlatform?: () => boolean;
       getPlatform?: () => string;
@@ -94,7 +133,7 @@ export function setServerBaseUrl(raw: string): string {
 
 export function resolveServerUrl(pathOrUrl: string): string {
   if (!pathOrUrl) return pathOrUrl;
-  if (/^https?:\/\//i.test(pathOrUrl)) return pathOrUrl;
+  if (/^(https?|data|blob):/i.test(pathOrUrl)) return pathOrUrl;
   const base = getServerBaseUrl();
   if (!base) return pathOrUrl;
   const normalizedPath = pathOrUrl.startsWith('/') ? pathOrUrl : `/${pathOrUrl}`;

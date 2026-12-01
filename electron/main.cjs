@@ -1,4 +1,15 @@
-const {app, BrowserWindow, Menu, Tray, clipboard, ipcMain, nativeImage, shell} = require('electron');
+const {
+  app,
+  BrowserWindow,
+  Menu,
+  Notification,
+  Tray,
+  clipboard,
+  ipcMain,
+  nativeImage,
+  powerSaveBlocker,
+  shell,
+} = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const {pathToFileURL} = require('node:url');
@@ -9,15 +20,39 @@ if (!isSingleInstance) {
   process.exit(0);
 }
 
+if (process.platform === 'win32') {
+  app.setAppUserModelId('com.howl.homemessenger');
+}
+
 let mainWindow = null;
 let tray = null;
 let isQuitting = false;
+let powerSaveBlockerId = null;
 let hostInfo = {
   protocol: 'http',
   port: Number(process.env.PORT) || 3000,
   localUrls: ['http://localhost:3000'],
   dataDir: '',
 };
+
+function logServerFault(label, err) {
+  try {
+    const logDir = app.getPath('userData');
+    const logFile = path.join(logDir, 'howl-server.log');
+    const detail = err instanceof Error ? err.stack || err.message : String(err);
+    fs.appendFileSync(logFile, `[${new Date().toISOString()}] ${label}: ${detail}\n`, 'utf-8');
+  } catch {
+    // Ignore logging errors
+  }
+}
+
+process.on('uncaughtException', (err) => {
+  logServerFault('uncaughtException', err);
+});
+
+process.on('unhandledRejection', (reason) => {
+  logServerFault('unhandledRejection', reason);
+});
 
 function getAppIconPath() {
   const candidates = [
@@ -198,6 +233,50 @@ ipcMain.handle('howl:open-data-folder', () => {
   return '';
 });
 
+ipcMain.handle('howl:notify', (_event, payload) => {
+  try {
+    if (!Notification.isSupported()) return false;
+    const rawTitle = typeof payload?.title === 'string' ? payload.title : 'Howl';
+    const rawBody = typeof payload?.body === 'string' ? payload.body : 'New family message';
+    const channelId = typeof payload?.channelId === 'string' ? payload.channelId.slice(0, 80) : '';
+    const title = rawTitle.replace(/\s+/g, ' ').trim().slice(0, 80) || 'Howl';
+    const body = rawBody.replace(/\s+/g, ' ').trim().slice(0, 180) || 'New family message';
+    const iconPath = getAppIconPath();
+    let iconImage;
+    if (iconPath) {
+      try {
+        const candidate = nativeImage.createFromPath(iconPath);
+        if (!candidate.isEmpty()) iconImage = candidate;
+      } catch {
+        iconImage = undefined;
+      }
+    }
+
+    const notification = new Notification({
+      title,
+      body,
+      ...(iconImage ? {icon: iconImage} : {}),
+      silent: Boolean(payload?.silent),
+    });
+
+    notification.on('click', () => {
+      if (mainWindow) {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.show();
+        mainWindow.focus();
+        if (channelId) {
+          mainWindow.webContents.send('howl:notification-click', channelId);
+        }
+      }
+    });
+
+    notification.show();
+    return true;
+  } catch {
+    return false;
+  }
+});
+
 app.on('second-instance', () => {
   if (mainWindow) {
     if (mainWindow.isMinimized()) mainWindow.restore();
@@ -208,9 +287,16 @@ app.on('second-instance', () => {
 
 app.on('before-quit', () => {
   isQuitting = true;
+  if (powerSaveBlockerId !== null && powerSaveBlocker.isStarted(powerSaveBlockerId)) {
+    powerSaveBlocker.stop(powerSaveBlockerId);
+    powerSaveBlockerId = null;
+  }
 });
 
 app.whenReady().then(async () => {
+  if (powerSaveBlockerId === null) {
+    powerSaveBlockerId = powerSaveBlocker.start('prevent-app-suspension');
+  }
   const info = await bootEmbeddedServer();
   const localDesktopUrl = `${info.protocol}://localhost:${info.port}`;
   createWindow(localDesktopUrl);

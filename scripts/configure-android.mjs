@@ -17,6 +17,21 @@ const manifestPath = path.join(androidAppDir, 'src', 'main', 'AndroidManifest.xm
 if (fs.existsSync(manifestPath)) {
   let manifest = fs.readFileSync(manifestPath, 'utf-8');
 
+  // Write explicit network_security_config.xml allowing home LAN HTTP and user-installed local HTTPS CA certs
+  const xmlDir = path.join(androidAppDir, 'src', 'main', 'res', 'xml');
+  if (!fs.existsSync(xmlDir)) fs.mkdirSync(xmlDir, {recursive: true});
+  const networkSecurityXml = `<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="user" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>
+`;
+  fs.writeFileSync(path.join(xmlDir, 'network_security_config.xml'), networkSecurityXml, 'utf-8');
+
   if (!manifest.includes('android:usesCleartextTraffic')) {
     manifest = manifest.replace(
       '<application',
@@ -24,10 +39,33 @@ if (fs.existsSync(manifestPath)) {
     );
   }
 
+  if (!manifest.includes('android:networkSecurityConfig')) {
+    manifest = manifest.replace(
+      '<application',
+      '<application\n        android:networkSecurityConfig="@xml/network_security_config"',
+    );
+  }
+
+  if (manifest.includes('android:windowSoftInputMode=')) {
+    manifest = manifest.replace(
+      /android:windowSoftInputMode="[^"]*"/,
+      'android:windowSoftInputMode="adjustNothing"',
+    );
+  } else {
+    manifest = manifest.replace(
+      '<activity',
+      '<activity\n            android:windowSoftInputMode="adjustNothing"',
+    );
+  }
+
   const requiredPermissions = [
     '<uses-permission android:name="android.permission.INTERNET" />',
     '<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />',
     '<uses-permission android:name="android.permission.CAMERA" />',
+    '<uses-permission android:name="android.permission.RECORD_AUDIO" />',
+    '<uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />',
+    '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />',
+    '<uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />',
   ];
 
   for (const perm of requiredPermissions) {
@@ -37,7 +75,7 @@ if (fs.existsSync(manifestPath)) {
   }
 
   fs.writeFileSync(manifestPath, manifest, 'utf-8');
-  console.log('Updated AndroidManifest.xml with Camera & Home Wi-Fi permissions.');
+  console.log('Updated AndroidManifest.xml with Camera, Microphone, Notifications, adjustNothing, and Home Wi-Fi permissions.');
 }
 
 // 2. Copy Howl howling-wolf PNG icons into Android mipmap launcher folders
@@ -75,3 +113,895 @@ if (fs.existsSync(icon512) && fs.existsSync(resDir)) {
 
   console.log('Installed Howl wolf launcher icons across Android mipmap densities.');
 }
+
+// 3. Patch MainActivity.java for:
+//    - Clean top safe-area inset below status bar/cutout
+//    - Auto-hiding bottom Android navigation buttons (sticky immersive mode)
+//    - Smooth keyboard (IME) bottom inset so chat stays visible while typing
+//    - Native Android notification channel + JS bridge (window.HowlAndroid)
+const mainActivityPath = path.join(
+  androidAppDir,
+  'src',
+  'main',
+  'java',
+  'com',
+  'howl',
+  'homemessenger',
+  'MainActivity.java',
+);
+if (fs.existsSync(path.dirname(mainActivityPath))) {
+  const mainActivityJava = `package com.howl.homemessenger;
+
+import android.Manifest;
+import android.app.DownloadManager;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.ContentResolver;
+import android.content.ContentValues;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.media.MediaScannerConnection;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Environment;
+import android.provider.MediaStore;
+import android.util.Base64;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.ViewParent;
+import android.view.Window;
+import android.webkit.JavascriptInterface;
+import android.webkit.URLUtil;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.widget.Toast;
+import androidx.core.app.ActivityCompat;
+import androidx.core.app.NotificationCompat;
+import androidx.core.app.NotificationManagerCompat;
+import androidx.core.content.ContextCompat;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
+import com.getcapacitor.BridgeActivity;
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.ProtocolException;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.Iterator;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.json.JSONObject;
+
+public class MainActivity extends BridgeActivity {
+  private static final String CHANNEL_ID = "howl_messages";
+  private static final String EXTRA_CHANNEL_ID = "howl_channel_id";
+  private static final int REQ_POST_NOTIFICATIONS = 1001;
+  private static final int REQ_RECORD_AUDIO = 1002;
+
+  private final AtomicInteger notificationIdCounter = new AtomicInteger(100);
+  private final ExecutorService httpExecutor = Executors.newFixedThreadPool(4);
+  private volatile String pendingChannelId = "";
+  private boolean imeWasVisible = false;
+  private int lastImeBottom = 0;
+
+  @Override
+  public void onCreate(Bundle savedInstanceState) {
+    super.onCreate(savedInstanceState);
+    createNotificationChannel();
+    captureChannelFromIntent(getIntent());
+    configureSystemBars();
+    neutralizeCapacitorInsets();
+    attachNotificationBridge();
+  }
+
+  @Override
+  public void onDestroy() {
+    httpExecutor.shutdownNow();
+    super.onDestroy();
+  }
+
+  @Override
+  protected void onNewIntent(Intent intent) {
+    super.onNewIntent(intent);
+    setIntent(intent);
+    captureChannelFromIntent(intent);
+    notifyWebOfPendingChannel();
+  }
+
+  @Override
+  public void onResume() {
+    super.onResume();
+    neutralizeCapacitorInsets();
+    if (!imeWasVisible) {
+      hideNavigationBar();
+    }
+    notifyWebOfPendingChannel();
+  }
+
+  @Override
+  public void onWindowFocusChanged(boolean hasFocus) {
+    super.onWindowFocusChanged(hasFocus);
+    if (hasFocus && !imeWasVisible) {
+      hideNavigationBar();
+    }
+  }
+
+  private void createNotificationChannel() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      NotificationChannel channel = new NotificationChannel(
+          CHANNEL_ID,
+          "Howl Family Messages",
+          NotificationManager.IMPORTANCE_HIGH
+      );
+      channel.setDescription("Alerts for incoming private household messages and photos");
+      NotificationManager manager = getSystemService(NotificationManager.class);
+      if (manager != null) {
+        manager.createNotificationChannel(channel);
+      }
+    }
+  }
+
+  private void captureChannelFromIntent(Intent intent) {
+    if (intent == null) return;
+    String chId = intent.getStringExtra(EXTRA_CHANNEL_ID);
+    if (chId != null && !chId.trim().isEmpty()) {
+      pendingChannelId = chId.trim();
+      intent.removeExtra(EXTRA_CHANNEL_ID);
+    }
+  }
+
+  private void notifyWebOfPendingChannel() {
+    if (pendingChannelId == null || pendingChannelId.isEmpty()) return;
+    runOnUiThread(() -> {
+      if (getBridge() == null) return;
+      WebView webView = getBridge().getWebView();
+      if (webView != null) {
+        webView.evaluateJavascript(
+            "window.dispatchEvent(new Event('howl:pending-channel'));",
+            null
+        );
+      }
+    });
+  }
+
+  private void notifyWebOfImeChange(boolean visible, int heightPx) {
+    if (isFinishing() || isDestroyed()) return;
+    runOnUiThread(() -> {
+      if (isFinishing() || isDestroyed() || getBridge() == null) return;
+      WebView webView = getBridge().getWebView();
+      if (webView != null) {
+        String js = "window.dispatchEvent(new CustomEvent('howl:ime-change', { detail: { visible: "
+            + (visible ? "true" : "false")
+            + ", height: "
+            + heightPx
+            + " } }));";
+        webView.evaluateJavascript(js, null);
+      }
+    });
+  }
+
+  private void attachNotificationBridge() {
+    if (getBridge() == null) return;
+    WebView webView = getBridge().getWebView();
+    if (webView != null) {
+      webView.getSettings().setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+      webView.addJavascriptInterface(new HowlAndroidBridge(), "HowlAndroid");
+      webView.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) -> {
+        try {
+          if (url == null || url.isEmpty()) return;
+          if (url.startsWith("http://") || url.startsWith("https://")) {
+            String guessedName = URLUtil.guessFileName(url, contentDisposition, mimeType);
+            enqueueUrlDownload(guessedName, mimeType, url);
+          }
+        } catch (Throwable ignored) {
+          // Never crash on download listener errors
+        }
+      });
+    }
+  }
+
+  private String sanitizeFileName(String raw) {
+    String name = (raw == null || raw.trim().isEmpty()) ? "howl-file" : raw.trim();
+    name = name.replaceAll("[/\\\\\\\\:*?\\"<>|\\r\\n]+", "_").trim();
+    if (name.isEmpty()) name = "howl-file";
+    if (name.length() > 120) name = name.substring(0, 120);
+    return name;
+  }
+
+  private void showDownloadToast(String message) {
+    runOnUiThread(() -> {
+      if (!isFinishing() && !isDestroyed()) {
+        Toast.makeText(MainActivity.this, message, Toast.LENGTH_SHORT).show();
+      }
+    });
+  }
+
+  private boolean isSafeHttpUrl(String rawUrl) {
+    if (rawUrl == null) return false;
+    String trimmed = rawUrl.trim();
+    return trimmed.startsWith("http://") || trimmed.startsWith("https://");
+  }
+
+  private boolean isPrivateLanHost(String host) {
+    if (host == null) return false;
+    String h = host.trim().toLowerCase();
+    if (h.isEmpty()) return false;
+    if (h.equals("localhost") || h.startsWith("127.") || h.startsWith("192.168.") || h.startsWith("10.")) {
+      return true;
+    }
+    if (h.endsWith(".local") || h.endsWith(".lan")) {
+      return true;
+    }
+    if (h.startsWith("172.")) {
+      String[] parts = h.split("\\\\.");
+      if (parts.length == 4) {
+        try {
+          int second = Integer.parseInt(parts[1]);
+          if (second >= 16 && second <= 31) return true;
+        } catch (NumberFormatException ignored) {
+          // Not a numeric IPv4
+        }
+      }
+    }
+    return false;
+  }
+
+  @SuppressWarnings("deprecation")
+  private Network findActiveWifiNetwork() {
+    try {
+      ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+      if (cm == null) return null;
+      Network[] networks = cm.getAllNetworks();
+      if (networks == null) return null;
+      Network fallbackWifi = null;
+      for (Network net : networks) {
+        if (net == null) continue;
+        NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+        if (caps == null) continue;
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+          if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+            return net;
+          }
+          if (fallbackWifi == null) {
+            fallbackWifi = net;
+          }
+        }
+      }
+      return fallbackWifi;
+    } catch (Throwable ignored) {
+      return null;
+    }
+  }
+
+  private HttpURLConnection openConnectionForUrl(URL url, boolean preferWifiNetwork) throws Exception {
+    if (preferWifiNetwork && isPrivateLanHost(url.getHost())) {
+      Network wifiNet = findActiveWifiNetwork();
+      if (wifiNet != null) {
+        return (HttpURLConnection) wifiNet.openConnection(url);
+      }
+    }
+    return (HttpURLConnection) url.openConnection();
+  }
+
+  private String readStreamUtf8(InputStream stream) throws Exception {
+    if (stream == null) return "";
+    try (BufferedInputStream bis = new BufferedInputStream(stream);
+         ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+      byte[] buf = new byte[8192];
+      int total = 0;
+      int maxBytes = 16 * 1024 * 1024;
+      int read;
+      while ((read = bis.read(buf)) != -1) {
+        total += read;
+        if (total > maxBytes) break;
+        baos.write(buf, 0, read);
+      }
+      return baos.toString(StandardCharsets.UTF_8.name());
+    }
+  }
+
+  private void deliverNativeHttpResult(String requestId, JSONObject payload) {
+    if (isFinishing() || isDestroyed()) return;
+    try {
+      final String safeId = JSONObject.quote(requestId == null ? "" : requestId);
+      final String safePayload = JSONObject.quote(payload.toString())
+          .replace("\\u2028", "\\\\u2028")
+          .replace("\\u2029", "\\\\u2029");
+      runOnUiThread(() -> {
+        try {
+          if (isFinishing() || isDestroyed() || getBridge() == null) return;
+          WebView webView = getBridge().getWebView();
+          if (webView != null) {
+            String js = "window.__howlNativeHttpResolve && window.__howlNativeHttpResolve("
+                + safeId + ", " + safePayload + ");";
+            webView.evaluateJavascript(js, null);
+          }
+        } catch (Throwable ignored) {
+          // Never crash on WebView callback delivery
+        }
+      });
+    } catch (Throwable ignored) {
+      // Never crash on payload serialization
+    }
+  }
+
+  private JSONObject buildHttpErrorPayload(String message) {
+    JSONObject obj = new JSONObject();
+    try {
+      obj.put("ok", false);
+      obj.put("status", 0);
+      obj.put("contentType", "");
+      obj.put("text", "");
+      obj.put("error", message == null ? "Network error" : message);
+    } catch (Throwable ignored) {
+      // Ignore JSON error
+    }
+    return obj;
+  }
+
+  private boolean enqueueUrlDownload(String fileName, String mimeType, String url) {
+    try {
+      String safeName = sanitizeFileName(fileName);
+      String safeMime = (mimeType == null || mimeType.trim().isEmpty())
+          ? "application/octet-stream"
+          : mimeType.trim();
+      DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url));
+      request.setTitle(safeName);
+      request.setDescription("Downloading from Howl");
+      request.setMimeType(safeMime);
+      request.setNotificationVisibility(
+          DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
+      );
+      request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, safeName);
+      DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+      if (dm != null) {
+        dm.enqueue(request);
+        showDownloadToast("Saving to Downloads: " + safeName);
+        return true;
+      }
+    } catch (Throwable ignored) {
+      // Fall through to failure
+    }
+    return false;
+  }
+
+  private boolean hasNotificationPermission() {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+      return NotificationManagerCompat.from(this).areNotificationsEnabled();
+    }
+    return ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+        == PackageManager.PERMISSION_GRANTED;
+  }
+
+  private class HowlAndroidBridge {
+    @JavascriptInterface
+    public String getNotificationStatus() {
+      if (hasNotificationPermission()) {
+        return "granted";
+      }
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        return "prompt";
+      }
+      return "denied";
+    }
+
+    @JavascriptInterface
+    public void requestNotificationPermission() {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotificationPermission()) {
+        runOnUiThread(() -> ActivityCompat.requestPermissions(
+            MainActivity.this,
+            new String[]{Manifest.permission.POST_NOTIFICATIONS},
+            REQ_POST_NOTIFICATIONS
+        ));
+      }
+    }
+
+    @JavascriptInterface
+    public String getMicrophoneStatus() {
+      return ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.RECORD_AUDIO)
+          == PackageManager.PERMISSION_GRANTED
+          ? "granted"
+          : "prompt";
+    }
+
+    @JavascriptInterface
+    public void requestMicrophonePermission() {
+      if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.RECORD_AUDIO)
+          != PackageManager.PERMISSION_GRANTED) {
+        runOnUiThread(() -> ActivityCompat.requestPermissions(
+            MainActivity.this,
+            new String[]{Manifest.permission.RECORD_AUDIO},
+            REQ_RECORD_AUDIO
+        ));
+      }
+    }
+
+    @JavascriptInterface
+    public String consumePendingChannel() {
+      String ch = pendingChannelId;
+      pendingChannelId = "";
+      return ch == null ? "" : ch;
+    }
+
+    @JavascriptInterface
+    public boolean saveFileFromUrl(String fileName, String mimeType, String url) {
+      if (isFinishing() || isDestroyed() || url == null || url.trim().isEmpty()) {
+        return false;
+      }
+      return enqueueUrlDownload(fileName, mimeType, url.trim());
+    }
+
+    @JavascriptInterface
+    public boolean saveFileFromBase64(String fileName, String mimeType, String base64Data) {
+      if (isFinishing() || isDestroyed() || base64Data == null || base64Data.isEmpty()) {
+        return false;
+      }
+      final String safeName = sanitizeFileName(fileName);
+      final String safeMime = (mimeType == null || mimeType.trim().isEmpty())
+          ? "application/octet-stream"
+          : mimeType.trim();
+
+      new Thread(() -> {
+        try {
+          byte[] bytes = Base64.decode(base64Data, Base64.DEFAULT);
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ContentResolver resolver = getContentResolver();
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
+            values.put(MediaStore.Downloads.MIME_TYPE, safeMime);
+            values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+            values.put(MediaStore.Downloads.IS_PENDING, 1);
+
+            Uri itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+            if (itemUri == null) {
+              showDownloadToast("Could not save " + safeName);
+              return;
+            }
+            try (OutputStream out = resolver.openOutputStream(itemUri)) {
+              if (out != null) {
+                out.write(bytes);
+                out.flush();
+              }
+            }
+            ContentValues ready = new ContentValues();
+            ready.put(MediaStore.Downloads.IS_PENDING, 0);
+            resolver.update(itemUri, ready, null, null);
+            showDownloadToast("Saved to Downloads: " + safeName);
+          } else {
+            File downloadsDir = Environment.getExternalStoragePublicDirectory(
+                Environment.DIRECTORY_DOWNLOADS
+            );
+            if (!downloadsDir.exists()) {
+              downloadsDir.mkdirs();
+            }
+            File target = new File(downloadsDir, safeName);
+            int counter = 1;
+            int dot = safeName.lastIndexOf('.');
+            String base = dot > 0 ? safeName.substring(0, dot) : safeName;
+            String ext = dot > 0 ? safeName.substring(dot) : "";
+            while (target.exists() && counter < 999) {
+              target = new File(downloadsDir, base + " (" + counter + ")" + ext);
+              counter++;
+            }
+            try (FileOutputStream fos = new FileOutputStream(target)) {
+              fos.write(bytes);
+              fos.flush();
+            }
+            MediaScannerConnection.scanFile(
+                MainActivity.this,
+                new String[]{target.getAbsolutePath()},
+                new String[]{safeMime},
+                null
+            );
+            showDownloadToast("Saved to Downloads: " + target.getName());
+          }
+        } catch (Throwable err) {
+          showDownloadToast("Failed to save " + safeName);
+        }
+      }).start();
+      return true;
+    }
+
+    @JavascriptInterface
+    public void httpRequestAsync(
+        String requestId,
+        String method,
+        String urlStr,
+        String headersJson,
+        String bodyText,
+        int timeoutMs
+    ) {
+      if (isFinishing() || isDestroyed()) return;
+      final String reqId = requestId == null ? "" : requestId;
+      final String safeUrl = urlStr == null ? "" : urlStr.trim();
+      final String safeMethod = (method == null || method.trim().isEmpty())
+          ? "GET"
+          : method.trim().toUpperCase();
+      final int safeTimeout = Math.max(2000, Math.min(timeoutMs > 0 ? timeoutMs : 12000, 45000));
+
+      try {
+        httpExecutor.execute(() -> {
+          if (!isSafeHttpUrl(safeUrl)) {
+            deliverNativeHttpResult(reqId, buildHttpErrorPayload("Invalid URL"));
+            return;
+          }
+          Throwable lastErr = null;
+          try {
+            URL url = new URL(safeUrl);
+            boolean lanHost = isPrivateLanHost(url.getHost());
+            boolean hasWifiNet = lanHost && findActiveWifiNetwork() != null;
+            boolean[] attemptModes = hasWifiNet ? new boolean[]{true, false} : new boolean[]{false};
+
+            for (int i = 0; i < attemptModes.length; i++) {
+              boolean useWifi = attemptModes[i];
+              int attemptConnectTimeout = attemptModes.length > 1
+                  ? Math.max(2200, Math.min(safeTimeout / 2, 4000))
+                  : Math.min(safeTimeout, 8000);
+              HttpURLConnection conn = null;
+              try {
+                conn = openConnectionForUrl(url, useWifi);
+                conn.setConnectTimeout(attemptConnectTimeout);
+                conn.setReadTimeout(safeTimeout);
+                conn.setInstanceFollowRedirects(true);
+                conn.setUseCaches(false);
+                conn.setRequestProperty("Connection", "close");
+                try {
+                  conn.setRequestMethod(safeMethod);
+                } catch (ProtocolException pe) {
+                  if ("PATCH".equals(safeMethod)) {
+                    conn.setRequestMethod("POST");
+                    conn.setRequestProperty("X-HTTP-Method-Override", "PATCH");
+                  } else {
+                    throw pe;
+                  }
+                }
+
+                if (headersJson != null && !headersJson.trim().isEmpty()) {
+                  JSONObject hdrs = new JSONObject(headersJson);
+                  Iterator<String> keys = hdrs.keys();
+                  while (keys.hasNext()) {
+                    String key = keys.next();
+                    String val = hdrs.optString(key, "");
+                    if (!key.isEmpty() && !val.isEmpty()) {
+                      conn.setRequestProperty(key, val);
+                    }
+                  }
+                }
+
+                boolean hasBody = bodyText != null && !bodyText.isEmpty()
+                    && ("POST".equals(safeMethod) || "PUT".equals(safeMethod) || "PATCH".equals(safeMethod));
+                if (hasBody) {
+                  byte[] payloadBytes = bodyText.getBytes(StandardCharsets.UTF_8);
+                  conn.setDoOutput(true);
+                  conn.setFixedLengthStreamingMode(payloadBytes.length);
+                  try (OutputStream out = conn.getOutputStream()) {
+                    out.write(payloadBytes);
+                    out.flush();
+                  }
+                }
+
+                int status = conn.getResponseCode();
+                String contentType = conn.getContentType();
+                InputStream respStream = (status >= 200 && status < 400)
+                    ? conn.getInputStream()
+                    : conn.getErrorStream();
+                String respText = readStreamUtf8(respStream);
+
+                JSONObject result = new JSONObject();
+                result.put("ok", status >= 200 && status < 300);
+                result.put("status", status);
+                result.put("contentType", contentType == null ? "" : contentType);
+                result.put("text", respText);
+                result.put("error", "");
+                deliverNativeHttpResult(reqId, result);
+                return;
+              } catch (Throwable err) {
+                lastErr = err;
+              } finally {
+                if (conn != null) {
+                  conn.disconnect();
+                }
+              }
+            }
+          } catch (Throwable err) {
+            lastErr = err;
+          }
+
+          String detail = lastErr == null
+              ? "Network error"
+              : (lastErr.getClass().getSimpleName()
+                  + (lastErr.getMessage() != null ? ": " + lastErr.getMessage() : ""));
+          deliverNativeHttpResult(reqId, buildHttpErrorPayload(detail));
+        });
+      } catch (Throwable submitErr) {
+        String detail = submitErr.getClass().getSimpleName()
+            + (submitErr.getMessage() != null ? ": " + submitErr.getMessage() : "");
+        deliverNativeHttpResult(reqId, buildHttpErrorPayload(detail));
+      }
+    }
+
+    @JavascriptInterface
+    public void uploadMultipartAsync(
+        String requestId,
+        String urlStr,
+        String authHeader,
+        String fileName,
+        String mimeType,
+        String base64Data,
+        String textField,
+        String ttlSeconds,
+        int timeoutMs
+    ) {
+      if (isFinishing() || isDestroyed()) return;
+      final String reqId = requestId == null ? "" : requestId;
+      final String safeUrl = urlStr == null ? "" : urlStr.trim();
+      final String safeName = sanitizeFileName(fileName);
+      final String safeMime = (mimeType == null || mimeType.trim().isEmpty())
+          ? "application/octet-stream"
+          : mimeType.trim();
+      final int safeTimeout = Math.max(10000, Math.min(timeoutMs > 0 ? timeoutMs : 45000, 120000));
+
+      try {
+        httpExecutor.execute(() -> {
+          if (!isSafeHttpUrl(safeUrl) || base64Data == null || base64Data.isEmpty()) {
+            deliverNativeHttpResult(reqId, buildHttpErrorPayload("Invalid upload parameters"));
+            return;
+          }
+          HttpURLConnection conn = null;
+          try {
+            byte[] fileBytes = Base64.decode(base64Data, Base64.DEFAULT);
+            String boundary = "----HowlNativeBoundary" + System.currentTimeMillis();
+            String crlf = "\\r\\n";
+
+            ByteArrayOutputStream multipart = new ByteArrayOutputStream();
+            if (textField != null && !textField.trim().isEmpty()) {
+              multipart.write(("--" + boundary + crlf).getBytes(StandardCharsets.UTF_8));
+              multipart.write(("Content-Disposition: form-data; name=\\"text\\"" + crlf + crlf)
+                  .getBytes(StandardCharsets.UTF_8));
+              multipart.write(textField.trim().getBytes(StandardCharsets.UTF_8));
+              multipart.write(crlf.getBytes(StandardCharsets.UTF_8));
+            }
+            if (ttlSeconds != null && !ttlSeconds.trim().isEmpty()) {
+              multipart.write(("--" + boundary + crlf).getBytes(StandardCharsets.UTF_8));
+              multipart.write(("Content-Disposition: form-data; name=\\"ttlSeconds\\"" + crlf + crlf)
+                  .getBytes(StandardCharsets.UTF_8));
+              multipart.write(ttlSeconds.trim().getBytes(StandardCharsets.UTF_8));
+              multipart.write(crlf.getBytes(StandardCharsets.UTF_8));
+            }
+
+            multipart.write(("--" + boundary + crlf).getBytes(StandardCharsets.UTF_8));
+            multipart.write((
+                "Content-Disposition: form-data; name=\\"file\\"; filename=\\""
+                + safeName.replace("\\"", "_")
+                + "\\"" + crlf
+            ).getBytes(StandardCharsets.UTF_8));
+            multipart.write(("Content-Type: " + safeMime + crlf + crlf).getBytes(StandardCharsets.UTF_8));
+            multipart.write(fileBytes);
+            multipart.write(crlf.getBytes(StandardCharsets.UTF_8));
+            multipart.write(("--" + boundary + "--" + crlf).getBytes(StandardCharsets.UTF_8));
+
+            byte[] bodyBytes = multipart.toByteArray();
+
+            URL url = new URL(safeUrl);
+            conn = openConnectionForUrl(url, true);
+            conn.setConnectTimeout(10000);
+            conn.setReadTimeout(safeTimeout);
+            conn.setUseCaches(false);
+            conn.setRequestMethod("POST");
+            conn.setRequestProperty("Connection", "close");
+            conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
+            if (authHeader != null && !authHeader.trim().isEmpty()) {
+              conn.setRequestProperty("Authorization", authHeader.trim());
+            }
+            conn.setDoOutput(true);
+            conn.setFixedLengthStreamingMode(bodyBytes.length);
+            try (OutputStream out = conn.getOutputStream()) {
+              out.write(bodyBytes);
+              out.flush();
+            }
+
+            int status = conn.getResponseCode();
+            String contentType = conn.getContentType();
+            InputStream respStream = (status >= 200 && status < 400)
+                ? conn.getInputStream()
+                : conn.getErrorStream();
+            String respText = readStreamUtf8(respStream);
+
+            JSONObject result = new JSONObject();
+            result.put("ok", status >= 200 && status < 300);
+            result.put("status", status);
+            result.put("contentType", contentType == null ? "" : contentType);
+            result.put("text", respText);
+            result.put("error", "");
+            deliverNativeHttpResult(reqId, result);
+          } catch (Throwable err) {
+            String detail = err.getClass().getSimpleName()
+                + (err.getMessage() != null ? ": " + err.getMessage() : "");
+            deliverNativeHttpResult(reqId, buildHttpErrorPayload(detail));
+          } finally {
+            if (conn != null) {
+              conn.disconnect();
+            }
+          }
+        });
+      } catch (Throwable submitErr) {
+        String detail = submitErr.getClass().getSimpleName()
+            + (submitErr.getMessage() != null ? ": " + submitErr.getMessage() : "");
+        deliverNativeHttpResult(reqId, buildHttpErrorPayload(detail));
+      }
+    }
+
+    @JavascriptInterface
+    public void notify(String title, String body, String channelId) {
+      if (isFinishing() || isDestroyed()) return;
+      if (!hasNotificationPermission()) return;
+      final String safeTitle = (title == null || title.trim().isEmpty()) ? "Howl" : title.trim();
+      final String safeBody = (body == null || body.trim().isEmpty()) ? "New family message" : body.trim();
+      final String safeChannel = channelId == null ? "" : channelId.trim();
+
+      runOnUiThread(() -> {
+        if (isFinishing() || isDestroyed()) return;
+        try {
+          Intent openIntent = new Intent(MainActivity.this, MainActivity.class);
+          openIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+          if (!safeChannel.isEmpty()) {
+            openIntent.putExtra(EXTRA_CHANNEL_ID, safeChannel);
+          }
+
+          int requestCode = notificationIdCounter.incrementAndGet();
+          int pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
+          PendingIntent pendingIntent = PendingIntent.getActivity(
+              MainActivity.this,
+              requestCode,
+              openIntent,
+              pendingFlags
+          );
+
+          NotificationCompat.Builder builder = new NotificationCompat.Builder(MainActivity.this, CHANNEL_ID)
+              .setSmallIcon(android.R.drawable.stat_notify_chat)
+              .setContentTitle(safeTitle)
+              .setContentText(safeBody)
+              .setStyle(new NotificationCompat.BigTextStyle().bigText(safeBody))
+              .setPriority(NotificationCompat.PRIORITY_HIGH)
+              .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+              .setAutoCancel(true)
+              .setContentIntent(pendingIntent);
+
+          NotificationManagerCompat.from(MainActivity.this).notify(requestCode, builder.build());
+        } catch (Throwable ignored) {
+          // Never allow notification posting errors to interrupt chat
+        }
+      });
+    }
+  }
+
+  private void neutralizeCapacitorInsets() {
+    if (isFinishing() || isDestroyed() || getBridge() == null) return;
+    WebView webView = getBridge().getWebView();
+    if (webView == null) return;
+
+    webView.post(() -> {
+      if (isFinishing() || isDestroyed()) return;
+      View contentView = findViewById(android.R.id.content);
+      View current = webView;
+      while (current != null && current != contentView) {
+        if (current.getPaddingLeft() != 0
+            || current.getPaddingTop() != 0
+            || current.getPaddingRight() != 0
+            || current.getPaddingBottom() != 0) {
+          current.setPadding(0, 0, 0, 0);
+        }
+        ViewGroup.LayoutParams rawLp = current.getLayoutParams();
+        if (rawLp instanceof ViewGroup.MarginLayoutParams) {
+          ViewGroup.MarginLayoutParams lp = (ViewGroup.MarginLayoutParams) rawLp;
+          if (lp.leftMargin != 0 || lp.topMargin != 0 || lp.rightMargin != 0 || lp.bottomMargin != 0) {
+            lp.setMargins(0, 0, 0, 0);
+            current.setLayoutParams(lp);
+          }
+        }
+        if (current != webView && !"howl_insets_neutralized".equals(current.getTag())) {
+          current.setTag("howl_insets_neutralized");
+          ViewCompat.setOnApplyWindowInsetsListener(current, (v, insets) -> {
+            if (v.getPaddingLeft() != 0
+                || v.getPaddingTop() != 0
+                || v.getPaddingRight() != 0
+                || v.getPaddingBottom() != 0) {
+              v.setPadding(0, 0, 0, 0);
+            }
+            return WindowInsetsCompat.CONSUMED;
+          });
+        }
+        ViewParent parent = current.getParent();
+        current = (parent instanceof View) ? (View) parent : null;
+      }
+    });
+  }
+
+  private void configureSystemBars() {
+    Window window = getWindow();
+    WindowCompat.setDecorFitsSystemWindows(window, false);
+    window.setStatusBarColor(Color.parseColor("#0E1311"));
+    window.setNavigationBarColor(Color.TRANSPARENT);
+
+    View contentView = findViewById(android.R.id.content);
+    if (contentView != null) {
+      contentView.setBackgroundColor(Color.parseColor("#0E1311"));
+      ViewCompat.setOnApplyWindowInsetsListener(contentView, (view, windowInsets) -> {
+        Insets statusBars = windowInsets.getInsets(WindowInsetsCompat.Type.statusBars());
+        Insets cutout = windowInsets.getInsets(WindowInsetsCompat.Type.displayCutout());
+        Insets ime = windowInsets.getInsets(WindowInsetsCompat.Type.ime());
+
+        int topInset = Math.max(statusBars.top, cutout.top);
+        int leftInset = Math.max(statusBars.left, cutout.left);
+        int rightInset = Math.max(statusBars.right, cutout.right);
+        boolean imeVisible = windowInsets.isVisible(WindowInsetsCompat.Type.ime()) && ime.bottom > 0;
+        int bottomInset = imeVisible ? ime.bottom : 0;
+
+        boolean wasVisible = imeWasVisible;
+        int prevImeBottom = lastImeBottom;
+        imeWasVisible = imeVisible;
+        lastImeBottom = bottomInset;
+
+        if (view.getPaddingLeft() != leftInset
+            || view.getPaddingTop() != topInset
+            || view.getPaddingRight() != rightInset
+            || view.getPaddingBottom() != bottomInset) {
+          view.setPadding(leftInset, topInset, rightInset, bottomInset);
+        }
+
+        neutralizeCapacitorInsets();
+
+        if (wasVisible != imeVisible || prevImeBottom != bottomInset) {
+          notifyWebOfImeChange(imeVisible, bottomInset);
+        }
+
+        if (wasVisible && !imeVisible) {
+          view.post(this::hideNavigationBar);
+          view.postDelayed(this::hideNavigationBar, 180);
+        }
+
+        return WindowInsetsCompat.CONSUMED;
+      });
+
+      ViewCompat.requestApplyInsets(contentView);
+    }
+
+    hideNavigationBar();
+  }
+
+  private void hideNavigationBar() {
+    Window window = getWindow();
+    WindowInsetsControllerCompat controller =
+        WindowCompat.getInsetsController(window, window.getDecorView());
+    if (controller != null) {
+      controller.setAppearanceLightStatusBars(false);
+      controller.setAppearanceLightNavigationBars(false);
+      controller.setSystemBarsBehavior(
+          WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+      );
+      controller.hide(WindowInsetsCompat.Type.navigationBars());
+    }
+  }
+}
+`;
+  fs.writeFileSync(mainActivityPath, mainActivityJava, 'utf-8');
+  console.log('Configured MainActivity.java with single-source-of-truth IME inset padding, Capacitor inset neutralization, native notifications bridge, top safe-area inset, and auto-hiding bottom nav buttons.');
+}
+
+

@@ -1,6 +1,7 @@
-import React, {useEffect} from 'react';
-import {ChevronLeft, ChevronRight, Download, Trash2, X} from 'lucide-react';
+import React, {useEffect, useState} from 'react';
+import {Check, ChevronLeft, ChevronRight, Download, Trash2, X} from 'lucide-react';
 import {formatBytes, formatTimeShort} from '../lib/api';
+import {downloadAttachmentFile} from '../lib/download';
 
 export interface LightboxPhoto {
   messageId: string;
@@ -29,6 +30,11 @@ export const LightboxModal: React.FC<LightboxModalProps> = ({
   onDelete,
 }) => {
   const photo = photos[activeIndex];
+  const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
+
+  useEffect(() => {
+    setSaveStatus('idle');
+  }, [activeIndex]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -44,7 +50,20 @@ export const LightboxModal: React.FC<LightboxModalProps> = ({
 
   if (!photo) return null;
 
-  const downloadHref = `${photo.url}${photo.url.includes('?') ? '&' : '?'}download=1`;
+  const handleSavePhoto = async () => {
+    setSaveStatus('saving');
+    const res = await downloadAttachmentFile({
+      url: photo.url,
+      fileName: photo.fileName,
+      mimeType: 'image/jpeg',
+    });
+    if (res.ok) {
+      setSaveStatus('saved');
+      window.setTimeout(() => setSaveStatus('idle'), 2400);
+    } else {
+      setSaveStatus('idle');
+    }
+  };
 
   return (
     <div
@@ -69,14 +88,22 @@ export const LightboxModal: React.FC<LightboxModalProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
-          <a
-            href={downloadHref}
-            download={photo.fileName}
-            className="min-h-[44px] min-w-[44px] px-3 rounded-xl bg-white/10 hover:bg-white/20 flex items-center justify-center gap-2 text-sm font-medium transition-colors"
+          <button
+            type="button"
+            disabled={saveStatus === 'saving'}
+            onClick={() => void handleSavePhoto()}
+            aria-label={`Save ${photo.fileName}`}
+            className="min-h-[44px] min-w-[44px] px-3 rounded-xl bg-white/10 hover:bg-white/20 disabled:opacity-60 flex items-center justify-center gap-2 text-sm font-medium transition-colors"
           >
-            <Download className="w-4 h-4" />
-            <span className="hidden sm:inline">Save</span>
-          </a>
+            {saveStatus === 'saved' ? (
+              <Check className="w-4 h-4 text-emerald-300" />
+            ) : (
+              <Download className="w-4 h-4" />
+            )}
+            <span className="hidden sm:inline">
+              {saveStatus === 'saving' ? 'Saving...' : saveStatus === 'saved' ? 'Saved' : 'Save'}
+            </span>
+          </button>
           {onDelete && (
             <button
               type="button"

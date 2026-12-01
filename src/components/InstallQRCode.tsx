@@ -2,9 +2,11 @@ import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {
   Check,
   Copy,
+  Download,
   ExternalLink,
   Globe,
   Link2,
+  Package,
   RotateCcw,
   ShieldCheck,
   Wifi,
@@ -12,8 +14,9 @@ import {
 import QRCode from 'qrcode';
 import {usePWAInstall} from '../hooks/usePWAInstall';
 import {useTheme} from '../hooks/useTheme';
+import {formatBytes} from '../lib/api';
 import {resolveServerUrl} from '../lib/serverEndpoint';
-import type {NetworkInfo} from '../shared/types';
+import type {NetworkInfo, StandaloneInstallersInfo} from '../shared/types';
 import {GalacticGlyphs} from './DatapadChrome';
 
 const CUSTOM_SHARE_URL_KEY = 'howl_custom_share_url';
@@ -32,19 +35,35 @@ export function validateInstallUrl(raw: string): string | null {
   }
 }
 
+type QrSourceMode = 'lan-apk' | 'github-apk' | 'cloud' | 'lan';
+
 interface InstallQRCodeProps {
   network?: NetworkInfo | null;
+  installers?: StandaloneInstallersInfo | null;
   compact?: boolean;
+  preferApk?: boolean;
 }
 
-export const InstallQRCode: React.FC<InstallQRCodeProps> = ({network, compact = false}) => {
+export const InstallQRCode: React.FC<InstallQRCodeProps> = ({
+  network,
+  installers = null,
+  compact = false,
+  preferApk = true,
+}) => {
   const {isCloudOrigin, currentOrigin} = usePWAInstall();
   const {playCue} = useTheme();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  const [sourceMode, setSourceMode] = useState<'cloud' | 'lan'>(() =>
-    isCloudOrigin ? 'cloud' : 'lan',
-  );
+  const hasLocalApk = Boolean(installers?.androidApk.available);
+  const hasGithubApk = Boolean(installers?.githubAndroidApkUrl);
+
+  const pickBestDefaultMode = (): QrSourceMode => {
+    if (preferApk && hasLocalApk) return 'lan-apk';
+    if (preferApk && hasGithubApk) return 'github-apk';
+    return isCloudOrigin ? 'cloud' : 'lan';
+  };
+
+  const [sourceMode, setSourceMode] = useState<QrSourceMode>(pickBestDefaultMode);
   const [customUrlInput, setCustomUrlInput] = useState<string>(() => {
     try {
       return localStorage.getItem(CUSTOM_SHARE_URL_KEY) || '';
@@ -56,24 +75,57 @@ export const InstallQRCode: React.FC<InstallQRCodeProps> = ({network, compact = 
   const [copied, setCopied] = useState(false);
   const [qrError, setQrError] = useState<string | null>(null);
 
+  // Auto-upgrade QR mode when a local APK or GitHub Release APK becomes available
   useEffect(() => {
-    setSourceMode(isCloudOrigin ? 'cloud' : 'lan');
-  }, [isCloudOrigin]);
+    if (sourceMode === 'lan-apk' && !hasLocalApk) {
+      setSourceMode(hasGithubApk ? 'github-apk' : isCloudOrigin ? 'cloud' : 'lan');
+      return;
+    }
+    if (sourceMode === 'github-apk' && !hasGithubApk) {
+      setSourceMode(hasLocalApk ? 'lan-apk' : isCloudOrigin ? 'cloud' : 'lan');
+      return;
+    }
+    if (preferApk && (sourceMode === 'cloud' || sourceMode === 'lan')) {
+      if (hasLocalApk) {
+        setSourceMode('lan-apk');
+      } else if (hasGithubApk) {
+        setSourceMode('github-apk');
+      }
+    }
+  }, [hasLocalApk, hasGithubApk, isCloudOrigin, preferApk, sourceMode]);
 
-  const lanUrl = network?.localUrls?.[0] || `http://localhost:${network?.port || 3000}`;
+  const lanBaseUrl = (
+    network?.localUrls?.[0] || `http://localhost:${network?.port || 3000}`
+  ).replace(/\/+$/, '');
+  const localApkUrl = `${isCloudOrigin ? currentOrigin.replace(/\/+$/, '') : lanBaseUrl}/api/install/package/android-apk`;
   const validatedCustomUrl = useMemo(() => validateInstallUrl(customUrlInput), [customUrlInput]);
   const hasInvalidCustom = customUrlInput.trim().length > 0 && !validatedCustomUrl;
 
   const activeUrl = useMemo(() => {
+    if (sourceMode === 'lan-apk' && hasLocalApk) {
+      return validateInstallUrl(localApkUrl) || currentOrigin || 'http://localhost:3000';
+    }
+    if (sourceMode === 'github-apk' && installers?.githubAndroidApkUrl) {
+      return installers.githubAndroidApkUrl;
+    }
     if (sourceMode === 'lan') {
-      return validateInstallUrl(lanUrl) || currentOrigin || 'http://localhost:3000';
+      return validateInstallUrl(lanBaseUrl) || currentOrigin || 'http://localhost:3000';
     }
     if (validatedCustomUrl) {
       return validatedCustomUrl;
     }
-    return validateInstallUrl(currentOrigin) || lanUrl;
-  }, [sourceMode, lanUrl, validatedCustomUrl, currentOrigin]);
+    return validateInstallUrl(currentOrigin) || lanBaseUrl;
+  }, [
+    sourceMode,
+    hasLocalApk,
+    localApkUrl,
+    installers?.githubAndroidApkUrl,
+    lanBaseUrl,
+    validatedCustomUrl,
+    currentOrigin,
+  ]);
 
+  const isApkQr = sourceMode === 'lan-apk' || sourceMode === 'github-apk';
   const isHttpsActive = activeUrl.startsWith('https://');
 
   useEffect(() => {
@@ -81,7 +133,7 @@ export const InstallQRCode: React.FC<InstallQRCodeProps> = ({network, compact = 
     if (!canvas || !activeUrl) return;
     let cancelled = false;
 
-    const size = compact ? 168 : 204;
+    const size = compact ? 168 : 200;
     QRCode.toCanvas(canvas, activeUrl, {
       width: size,
       margin: 2,
@@ -127,11 +179,54 @@ export const InstallQRCode: React.FC<InstallQRCodeProps> = ({network, compact = 
     }
   };
 
+  const sourceLabel =
+    sourceMode === 'lan-apk'
+      ? `Direct APK on Home Wi-Fi${installers?.androidApk.sizeBytes ? ` · ${formatBytes(installers.androidApk.sizeBytes)}` : ''}`
+      : sourceMode === 'github-apk'
+        ? `Direct APK via GitHub Releases (${installers?.githubRepo || ''})`
+        : sourceMode === 'lan'
+          ? 'Home Wi-Fi Instant App'
+          : 'Hosted Instant App';
+
   return (
     <div className="space-y-4">
       {/* Source Mode Switcher */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="inline-flex items-center gap-1 p-1 theme-control bg-subtle">
+        <div className="inline-flex flex-wrap items-center gap-1 p-1 theme-control bg-subtle">
+          {hasLocalApk && (
+            <button
+              type="button"
+              onClick={() => {
+                setSourceMode('lan-apk');
+                playCue('tap');
+              }}
+              className={`min-h-[38px] px-3 theme-control text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                sourceMode === 'lan-apk'
+                  ? 'bg-surface text-ink shadow-xs'
+                  : 'text-muted hover:text-ink'
+              }`}
+            >
+              <Package className="w-3.5 h-3.5 shrink-0" />
+              <span>Wi-Fi APK</span>
+            </button>
+          )}
+          {hasGithubApk && (
+            <button
+              type="button"
+              onClick={() => {
+                setSourceMode('github-apk');
+                playCue('tap');
+              }}
+              className={`min-h-[38px] px-3 theme-control text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                sourceMode === 'github-apk'
+                  ? 'bg-surface text-ink shadow-xs'
+                  : 'text-muted hover:text-ink'
+              }`}
+            >
+              <Download className="w-3.5 h-3.5 shrink-0" />
+              <span>GitHub APK</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {
@@ -145,7 +240,7 @@ export const InstallQRCode: React.FC<InstallQRCodeProps> = ({network, compact = 
             }`}
           >
             <Globe className="w-3.5 h-3.5 shrink-0" />
-            <span>AI Studio HTTPS</span>
+            <span>Web App Link</span>
           </button>
           <button
             type="button"
@@ -160,10 +255,10 @@ export const InstallQRCode: React.FC<InstallQRCodeProps> = ({network, compact = 
             }`}
           >
             <Wifi className="w-3.5 h-3.5 shrink-0" />
-            <span>Home Wi-Fi PC</span>
+            <span>Home Wi-Fi</span>
           </button>
         </div>
-        <GalacticGlyphs text="SCAN COMLINK" size="xs" />
+        <GalacticGlyphs text={isApkQr ? 'APK BEAM' : 'SCAN COMLINK'} size="xs" />
       </div>
 
       {/* QR Code Display Card */}
@@ -183,17 +278,17 @@ export const InstallQRCode: React.FC<InstallQRCodeProps> = ({network, compact = 
             )}
           </div>
           <p className="mt-2 text-[11px] text-muted text-center">
-            Point your Android camera here
+            {isApkQr ? 'Scan to download APK directly' : 'Point your phone camera here'}
           </p>
         </div>
 
         <div className="flex-1 min-w-0 w-full space-y-3">
           <div>
             <p className="text-xs text-muted flex flex-wrap items-center gap-x-2 gap-y-0.5">
-              <span>{sourceMode === 'cloud' ? 'Hosted Link' : 'Local Home Address'}</span>
+              <span>{sourceLabel}</span>
               <span aria-hidden="true">·</span>
-              <span className={isHttpsActive ? 'text-accent-ink font-medium' : 'text-warn-ink'}>
-                {isHttpsActive ? 'HTTPS Ready' : 'HTTP Mode'}
+              <span className={isHttpsActive || isApkQr ? 'text-accent-ink font-medium' : 'text-warn-ink'}>
+                {isApkQr ? 'Direct Installer' : isHttpsActive ? 'HTTPS Ready' : 'HTTP Mode'}
               </span>
             </p>
             <div className="mt-1.5 theme-control bg-canvas border border-edge px-3 py-2.5">
@@ -204,16 +299,30 @@ export const InstallQRCode: React.FC<InstallQRCodeProps> = ({network, compact = 
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <a
-              href={activeUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              onClick={() => playCue('tap')}
-              className="min-h-[44px] px-3.5 py-2 theme-control bg-accent text-on-accent text-xs font-semibold inline-flex items-center justify-center gap-1.5 hover:bg-accent-hover transition-colors whitespace-nowrap shrink-0"
-            >
-              <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-              <span>Open Standalone Tab</span>
-            </a>
+            {isApkQr ? (
+              <a
+                href={activeUrl}
+                download="Howl-Android.apk"
+                target={sourceMode === 'github-apk' ? '_blank' : undefined}
+                rel={sourceMode === 'github-apk' ? 'noopener noreferrer' : undefined}
+                onClick={() => playCue('tap')}
+                className="min-h-[44px] px-3.5 py-2 theme-control bg-accent text-on-accent text-xs font-semibold inline-flex items-center justify-center gap-1.5 hover:bg-accent-hover transition-colors whitespace-nowrap shrink-0"
+              >
+                <Download className="w-3.5 h-3.5 shrink-0" />
+                <span>Download APK</span>
+              </a>
+            ) : (
+              <a
+                href={activeUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={() => playCue('tap')}
+                className="min-h-[44px] px-3.5 py-2 theme-control bg-accent text-on-accent text-xs font-semibold inline-flex items-center justify-center gap-1.5 hover:bg-accent-hover transition-colors whitespace-nowrap shrink-0"
+              >
+                <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                <span>Open Standalone Tab</span>
+              </a>
+            )}
 
             <button
               type="button"
@@ -234,11 +343,26 @@ export const InstallQRCode: React.FC<InstallQRCodeProps> = ({network, compact = 
             </button>
           </div>
 
+          {sourceMode === 'lan-apk' && (
+            <p className="text-xs text-muted leading-relaxed">
+              Family Android phones on your home Wi-Fi can scan this QR code to download and
+              install <strong className="text-ink">Howl-Android.apk</strong> straight from this PC
+              with zero cables or cloud accounts.
+            </p>
+          )}
+
+          {sourceMode === 'github-apk' && (
+            <p className="text-xs text-muted leading-relaxed">
+              Downloads the latest <strong className="text-ink">Howl-Android.apk</strong> directly
+              from your GitHub Release—no ZIP unzipping or GitHub sign-in needed.
+            </p>
+          )}
+
           {sourceMode === 'cloud' && (
             <div className="pt-1 space-y-2">
               {!validatedCustomUrl && activeUrl.includes('ais-dev-') && (
                 <p className="text-[11px] text-muted leading-relaxed">
-                  Using your private developer preview link (
+                  Using your developer preview link (
                   <span className="font-mono-tabular text-ink">ais-dev-…</span>): sign into your
                   same Google account on Chrome to install, or paste your{' '}
                   <strong className="text-ink">Shared App URL</strong> below for family phones.
@@ -296,7 +420,7 @@ export const InstallQRCode: React.FC<InstallQRCodeProps> = ({network, compact = 
                     <p className="text-[11px] text-muted leading-relaxed">
                       Tip: Click <strong>Share App</strong> in AI Studio and paste the{' '}
                       <span className="font-mono-tabular">ais-pre-…</span> URL here so family
-                      Android phones can scan and install without your developer sign-in.
+                      Android phones can scan and install cleanly.
                     </p>
                   )}
                 </div>
@@ -308,10 +432,8 @@ export const InstallQRCode: React.FC<InstallQRCodeProps> = ({network, compact = 
             <div className="pt-0.5 space-y-2">
               {isCloudOrigin ? (
                 <p className="text-xs text-muted leading-relaxed">
-                  You are currently viewing AI Studio’s cloud preview, so the address above is an
-                  internal container IP. When you run{' '}
-                  <strong className="text-ink">Start-Howl-Windows11.ps1</strong> on your home PC,
-                  this QR automatically switches to your real home Wi-Fi{' '}
+                  You are currently viewing the cloud preview. When running Howl on your home PC,
+                  this QR switches to your real home Wi-Fi{' '}
                   <span className="font-mono-tabular text-ink">https://192.168.x.x:3000</span>{' '}
                   address.
                 </p>
@@ -319,7 +441,7 @@ export const InstallQRCode: React.FC<InstallQRCodeProps> = ({network, compact = 
                 <div className="space-y-2">
                   <p className="text-xs text-accent-ink inline-flex items-center gap-1.5">
                     <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-                    <span>Local HTTPS active — full Android PWA install and camera enabled.</span>
+                    <span>Local HTTPS active — full Android install and camera enabled.</span>
                   </p>
                   {network.caCertAvailable && (
                     <div>
@@ -336,9 +458,10 @@ export const InstallQRCode: React.FC<InstallQRCodeProps> = ({network, compact = 
                 </div>
               ) : (
                 <p className="text-xs text-muted leading-relaxed">
-                  Running over plain HTTP on your LAN. Launch via{' '}
-                  <strong className="text-ink">Start-Howl-Windows11.ps1</strong> to enable
-                  automatic local HTTPS for full Android PWA install and live camera capture.
+                  Running over plain HTTP on your LAN. Use{' '}
+                  <strong className="text-ink">Start-Howl-Windows11.ps1</strong> for local HTTPS,
+                  or host the standalone <strong className="text-ink">Howl-Android.apk</strong> in
+                  Home & Vault for direct QR install.
                 </p>
               )}
             </div>
