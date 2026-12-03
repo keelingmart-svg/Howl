@@ -2,14 +2,22 @@ import React, {createContext, useCallback, useContext, useEffect, useMemo, useSt
 import {playDatapadCue} from '../lib/datapadAudio';
 import type {DatapadCue} from '../lib/datapadAudio';
 
-export type ThemePreset = 'midnight-forest' | 'datapad';
-export type ColorMode = 'dark' | 'light';
+export type ThemePreset =
+  | 'midnight-forest'
+  | 'nordic-frost'
+  | 'warm-hearth'
+  | 'obsidian-oled'
+  | 'sunset-orchard'
+  | 'datapad';
+export type ColorMode = 'system' | 'dark' | 'light';
+export type ResolvedColorMode = 'dark' | 'light';
 export type DatapadFaction = 'rebel' | 'imperial' | 'mandalorian' | 'jedi';
 export type AurebeshColorMode = 'amber' | 'faction';
 
 interface ThemeContextValue {
   preset: ThemePreset;
   mode: ColorMode;
+  resolvedMode: ResolvedColorMode;
   datapadFaction: DatapadFaction;
   datapadGlyphs: boolean;
   datapadAurebeshColor: AurebeshColorMode;
@@ -34,11 +42,28 @@ const AUREBESH_COLOR_KEY = 'howl_datapad_aurebesh_color';
 const SCANLINES_KEY = 'howl_datapad_scanlines';
 const SOUND_KEY = 'howl_datapad_sound';
 
-const VALID_FACTIONS: DatapadFaction[] = ['rebel', 'imperial', 'mandalorian', 'jedi'];
+const VALID_PRESETS: readonly ThemePreset[] = [
+  'midnight-forest',
+  'nordic-frost',
+  'warm-hearth',
+  'obsidian-oled',
+  'sunset-orchard',
+  'datapad',
+];
+const VALID_MODES: readonly ColorMode[] = ['system', 'dark', 'light'];
+const VALID_FACTIONS: readonly DatapadFaction[] = ['rebel', 'imperial', 'mandalorian', 'jedi'];
 
 const THEME_COLORS: Record<string, string> = {
   'midnight-forest:dark': '#0E1311',
   'midnight-forest:light': '#FAF8F5',
+  'nordic-frost:dark': '#0B1218',
+  'nordic-frost:light': '#F4F7FA',
+  'warm-hearth:dark': '#14100E',
+  'warm-hearth:light': '#FAF6F1',
+  'obsidian-oled:dark': '#000000',
+  'obsidian-oled:light': '#F7F8FA',
+  'sunset-orchard:dark': '#141016',
+  'sunset-orchard:light': '#FBF6F3',
   'datapad:rebel:dark': '#0B0F13',
   'datapad:rebel:light': '#EDF2F5',
   'datapad:imperial:dark': '#090B0E',
@@ -72,15 +97,21 @@ function readBool(key: string, fallback: boolean): boolean {
   return fallback;
 }
 
+function getSystemColorMode(): ResolvedColorMode {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return 'dark';
+  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+
 const ThemeContext = createContext<ThemeContextValue | null>(null);
 
 export const ThemeProvider: React.FC<{children: React.ReactNode}> = ({children}) => {
   const [preset, setPresetState] = useState<ThemePreset>(() =>
-    readString(PRESET_KEY, ['midnight-forest', 'datapad'] as const, 'midnight-forest'),
+    readString(PRESET_KEY, VALID_PRESETS, 'midnight-forest'),
   );
   const [mode, setModeState] = useState<ColorMode>(() =>
-    readString(MODE_KEY, ['dark', 'light'] as const, 'dark'),
+    readString(MODE_KEY, VALID_MODES, 'system'),
   );
+  const [systemMode, setSystemMode] = useState<ResolvedColorMode>(() => getSystemColorMode());
   const [datapadFaction, setFactionState] = useState<DatapadFaction>(() =>
     readString(FACTION_KEY, VALID_FACTIONS, 'rebel'),
   );
@@ -94,15 +125,32 @@ export const ThemeProvider: React.FC<{children: React.ReactNode}> = ({children})
   const [datapadSound, setSoundState] = useState<boolean>(() => readBool(SOUND_KEY, true));
 
   useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const handleChange = () => setSystemMode(mq.matches ? 'dark' : 'light');
+    handleChange();
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', handleChange);
+      return () => mq.removeEventListener('change', handleChange);
+    }
+    mq.addListener(handleChange);
+    return () => mq.removeListener(handleChange);
+  }, []);
+
+  const resolvedMode: ResolvedColorMode = mode === 'system' ? systemMode : mode;
+
+  useEffect(() => {
     const root = document.documentElement;
     root.dataset.theme = preset;
     root.dataset.faction = datapadFaction;
     root.dataset.scanlines = datapadScanlines ? 'true' : 'false';
     root.dataset.aurebeshColor = datapadAurebeshColor;
-    root.classList.toggle('dark', mode === 'dark');
+    root.classList.toggle('dark', resolvedMode === 'dark');
 
     const colorKey =
-      preset === 'datapad' ? `datapad:${datapadFaction}:${mode}` : `${preset}:${mode}`;
+      preset === 'datapad'
+        ? `datapad:${datapadFaction}:${resolvedMode}`
+        : `${preset}:${resolvedMode}`;
     const metaTag = document.querySelector('meta[name="theme-color"]');
     if (metaTag) {
       metaTag.setAttribute('content', THEME_COLORS[colorKey] || '#0E1311');
@@ -122,6 +170,7 @@ export const ThemeProvider: React.FC<{children: React.ReactNode}> = ({children})
   }, [
     preset,
     mode,
+    resolvedMode,
     datapadFaction,
     datapadGlyphs,
     datapadAurebeshColor,
@@ -138,7 +187,10 @@ export const ThemeProvider: React.FC<{children: React.ReactNode}> = ({children})
   }, []);
 
   const toggleMode = useCallback(() => {
-    setModeState((prev) => (prev === 'dark' ? 'light' : 'dark'));
+    setModeState((prev) => {
+      const current = prev === 'system' ? getSystemColorMode() : prev;
+      return current === 'dark' ? 'light' : 'dark';
+    });
   }, []);
 
   const setDatapadFaction = useCallback((next: DatapadFaction) => {
@@ -174,6 +226,7 @@ export const ThemeProvider: React.FC<{children: React.ReactNode}> = ({children})
     () => ({
       preset,
       mode,
+      resolvedMode,
       datapadFaction,
       datapadGlyphs,
       datapadAurebeshColor,
@@ -192,6 +245,7 @@ export const ThemeProvider: React.FC<{children: React.ReactNode}> = ({children})
     [
       preset,
       mode,
+      resolvedMode,
       datapadFaction,
       datapadGlyphs,
       datapadAurebeshColor,

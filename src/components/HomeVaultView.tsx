@@ -1,17 +1,23 @@
-import React, {useState} from 'react';
+import React, {useRef, useState} from 'react';
 import {
+  Archive,
   Bell,
   BellOff,
   Check,
   ChevronDown,
   Cloud,
   Copy,
+  Download,
   HardDrive,
+  KeyRound,
   LogOut,
+  Pencil,
   Server,
   ShieldCheck,
   Smartphone,
   Trash2,
+  Upload,
+  UserMinus,
   Users,
   Volume2,
   Wifi,
@@ -22,6 +28,7 @@ import {AVATAR_STYLES, formatBytes, getInitials} from '../lib/api';
 import type {ConnectionMode} from '../lib/connectionMode';
 import type {NotificationPermissionState, NotificationPrefs} from '../lib/notifications';
 import type {
+  AvatarTone,
   Member,
   NetworkInfo,
   StandaloneInstallersInfo,
@@ -30,6 +37,8 @@ import type {
 import {GalacticGlyphs, HowlBrandBadge, getDatapadCopy} from './DatapadChrome';
 import {StandaloneAppCenter} from './StandaloneAppCenter';
 import {AppearanceSection} from './ThemeSwitcher';
+
+const TONE_OPTIONS: AvatarTone[] = ['pine', 'ochre', 'plum', 'slate', 'moss', 'berry'];
 
 export type CleanupRequestPayload =
   | {action: 'purge_expired'}
@@ -56,6 +65,18 @@ interface HomeVaultViewProps {
     payload: CleanupRequestPayload,
   ) => Promise<{removedCount: number; freedBytes: number}>;
   onStartDirectMessage: (memberId: string) => void;
+  onUpdateProfile: (payload: {name: string; tone: AvatarTone}) => Promise<void>;
+  onChangePasscode?: (payload: {
+    currentPasscode: string;
+    newPasscode: string;
+    householdName?: string;
+  }) => Promise<{signedOutCount: number; householdName: string}>;
+  onDownloadVaultBackup?: () => Promise<void>;
+  onRestoreVaultBackup?: (
+    file: File,
+  ) => Promise<{householdName: string; messageCount: number; fileCount: number}>;
+  canRemoveMembers: boolean;
+  onRemoveMember: (memberId: string) => Promise<void>;
   onLockDevice: () => void;
 }
 
@@ -135,6 +156,12 @@ export const HomeVaultView: React.FC<HomeVaultViewProps> = ({
   onInstallersChange,
   onRunCleanup,
   onStartDirectMessage,
+  onUpdateProfile,
+  onChangePasscode,
+  onDownloadVaultBackup,
+  onRestoreVaultBackup,
+  canRemoveMembers,
+  onRemoveMember,
   onLockDevice,
 }) => {
   const {preset, playCue} = useTheme();
@@ -143,25 +170,53 @@ export const HomeVaultView: React.FC<HomeVaultViewProps> = ({
   const isCloudMode = connectionMode === 'cloud';
   const [copiedText, setCopiedText] = useState<string | null>(null);
   const [cleanupNotice, setCleanupNotice] = useState<string | null>(null);
+  const [memberNotice, setMemberNotice] = useState<string | null>(null);
+  const [confirmRemoveMemberId, setConfirmRemoveMemberId] = useState<string | null>(null);
+  const [removingMemberId, setRemovingMemberId] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [confirmAction, setConfirmAction] = useState<string | null>(null);
   const [testingAlert, setTestingAlert] = useState(false);
 
+  // Inline Edit Profile state
+  const [editingSelf, setEditingSelf] = useState(false);
+  const [profileName, setProfileName] = useState(currentMember.name);
+  const [profileTone, setProfileTone] = useState<AvatarTone>(currentMember.tone);
+  const [savingProfile, setSavingProfile] = useState(false);
+
+  // Household Passcode Rotation state
+  const [currentPasscode, setCurrentPasscode] = useState('');
+  const [newPasscode, setNewPasscode] = useState('');
+  const [confirmNewPasscode, setConfirmNewPasscode] = useState('');
+  const [householdNameInput, setHouseholdNameInput] = useState(householdName);
+  const [savingPasscode, setSavingPasscode] = useState(false);
+  const [passcodeNotice, setPasscodeNotice] = useState<string | null>(null);
+  const [passcodeError, setPasscodeError] = useState<string | null>(null);
+
+  // Vault Backup & Restore state
+  const restoreInputRef = useRef<HTMLInputElement | null>(null);
+  const [downloadingBackup, setDownloadingBackup] = useState(false);
+  const [pendingRestoreFile, setPendingRestoreFile] = useState<File | null>(null);
+  const [restoringBackup, setRestoringBackup] = useState(false);
+  const [backupNotice, setBackupNotice] = useState<string | null>(null);
+  const [backupError, setBackupError] = useState<string | null>(null);
+
   // Collapsed by default on phones (< 1024px) for clean mobile ergonomics; open on desktop
   const [expandedSections, setExpandedSections] = useState<{
     storage: boolean;
+    security: boolean;
     network: boolean;
     apps: boolean;
   }>(() => {
     const isDesktop = typeof window !== 'undefined' && window.innerWidth >= 1024;
     return {
       storage: isDesktop,
+      security: false,
       network: isDesktop,
       apps: isDesktop,
     };
   });
 
-  const toggleSection = (key: 'storage' | 'network' | 'apps') => {
+  const toggleSection = (key: 'storage' | 'security' | 'network' | 'apps') => {
     playCue('tap');
     setExpandedSections((prev) => ({...prev, [key]: !prev[key]}));
   };
@@ -203,6 +258,124 @@ export const HomeVaultView: React.FC<HomeVaultViewProps> = ({
       await onSendTestNotification();
     } finally {
       window.setTimeout(() => setTestingAlert(false), 600);
+    }
+  };
+
+  const handleConfirmRemoveMember = async (member: Member) => {
+    setRemovingMemberId(member.id);
+    setMemberNotice(null);
+    try {
+      await onRemoveMember(member.id);
+      playCue('alert');
+      setConfirmRemoveMemberId(null);
+      setMemberNotice(`Removed ${member.name} from ${householdName}.`);
+    } catch (err) {
+      playCue('alert');
+      setMemberNotice(err instanceof Error ? err.message : `Could not remove ${member.name}.`);
+    } finally {
+      setRemovingMemberId(null);
+    }
+  };
+
+  const handleSaveProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanName = profileName.trim();
+    if (!cleanName || cleanName.length > 32) {
+      setMemberNotice('Enter a display name between 1 and 32 characters.');
+      return;
+    }
+    setSavingProfile(true);
+    setMemberNotice(null);
+    try {
+      await onUpdateProfile({name: cleanName, tone: profileTone});
+      playCue('unlock');
+      setEditingSelf(false);
+      setMemberNotice('Updated your display name and avatar color.');
+    } catch (err) {
+      playCue('alert');
+      setMemberNotice(err instanceof Error ? err.message : 'Could not update profile.');
+    } finally {
+      setSavingProfile(false);
+    }
+  };
+
+  const handleChangePasscodeSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onChangePasscode) return;
+    setPasscodeError(null);
+    setPasscodeNotice(null);
+
+    if (!currentPasscode.trim()) {
+      setPasscodeError('Enter your current household passcode.');
+      return;
+    }
+    if (newPasscode.trim().length < 6) {
+      setPasscodeError('New household passcode must be at least 6 characters.');
+      return;
+    }
+    if (newPasscode.trim() !== confirmNewPasscode.trim()) {
+      setPasscodeError('New passcode confirmation does not match.');
+      return;
+    }
+
+    setSavingPasscode(true);
+    try {
+      const res = await onChangePasscode({
+        currentPasscode: currentPasscode.trim(),
+        newPasscode: newPasscode.trim(),
+        householdName: householdNameInput.trim() || undefined,
+      });
+      playCue('unlock');
+      setCurrentPasscode('');
+      setNewPasscode('');
+      setConfirmNewPasscode('');
+      setPasscodeNotice(
+        res.signedOutCount > 0
+          ? `Passcode updated. Signed out ${res.signedOutCount} other connected device${res.signedOutCount === 1 ? '' : 's'}.`
+          : 'Household passcode updated. Other devices will need the new passcode on their next connection.',
+      );
+    } catch (err) {
+      playCue('alert');
+      setPasscodeError(err instanceof Error ? err.message : 'Could not update household passcode.');
+    } finally {
+      setSavingPasscode(false);
+    }
+  };
+
+  const handleDownloadBackupClick = async () => {
+    if (!onDownloadVaultBackup || downloadingBackup) return;
+    setBackupError(null);
+    setBackupNotice(null);
+    setDownloadingBackup(true);
+    try {
+      await onDownloadVaultBackup();
+      playCue('tap');
+      setBackupNotice('Full vault backup (.zip) download started.');
+    } catch (err) {
+      playCue('alert');
+      setBackupError(err instanceof Error ? err.message : 'Could not download vault backup.');
+    } finally {
+      setDownloadingBackup(false);
+    }
+  };
+
+  const handleConfirmRestore = async () => {
+    if (!onRestoreVaultBackup || !pendingRestoreFile || restoringBackup) return;
+    setBackupError(null);
+    setBackupNotice(null);
+    setRestoringBackup(true);
+    try {
+      const res = await onRestoreVaultBackup(pendingRestoreFile);
+      playCue('unlock');
+      setPendingRestoreFile(null);
+      setBackupNotice(
+        `Restored ${res.householdName}: ${res.messageCount} messages and ${res.fileCount} files.`,
+      );
+    } catch (err) {
+      playCue('alert');
+      setBackupError(err instanceof Error ? err.message : 'Could not restore backup file.');
+    } finally {
+      setRestoringBackup(false);
     }
   };
 
@@ -411,44 +584,167 @@ export const HomeVaultView: React.FC<HomeVaultViewProps> = ({
                 </div>
               </div>
 
+              {memberNotice && (
+                <div className="theme-control bg-accent-soft px-3 py-2 text-xs text-accent-ink font-medium">
+                  {memberNotice}
+                </div>
+              )}
+
               <div className="divide-y divide-edge border-t border-edge">
                 {members.map((member) => {
                   const isSelf = member.id === currentMember.id;
+                  const isConfirmingRemove = confirmRemoveMemberId === member.id;
+                  const isRemovingThis = removingMemberId === member.id;
                   return (
-                    <div
-                      key={member.id}
-                      className="py-2.5 flex items-center justify-between gap-3"
-                    >
-                      <div className="flex items-center gap-3 min-w-0">
-                        <div
-                          className={`relative w-9 h-9 rounded-full ${(AVATAR_STYLES[member.tone] || AVATAR_STYLES.pine).bg} ${(AVATAR_STYLES[member.tone] || AVATAR_STYLES.pine).text} flex items-center justify-center text-xs font-semibold shrink-0`}
-                        >
-                          {getInitials(member.name)}
-                          {member.online && (
-                            <span className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-accent border-2 border-surface" />
-                          )}
+                    <div key={member.id} className="py-2.5 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2.5">
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div
+                            className={`relative w-9 h-9 rounded-full ${(AVATAR_STYLES[member.tone] || AVATAR_STYLES.pine).bg} ${(AVATAR_STYLES[member.tone] || AVATAR_STYLES.pine).text} flex items-center justify-center text-xs font-semibold shrink-0`}
+                          >
+                            {getInitials(member.name)}
+                            {member.online && (
+                              <span className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-accent border-2 border-surface" />
+                            )}
+                          </div>
+                          <div className="min-w-0">
+                            <p className="text-sm font-medium text-ink truncate">
+                              {member.name} {isSelf ? '(You)' : ''}
+                            </p>
+                            <p className="text-xs text-muted">
+                              {member.online
+                                ? isCloudMode
+                                  ? 'Online · Cloud Sync'
+                                  : 'Online at home'
+                                : 'Offline'}
+                            </p>
+                          </div>
                         </div>
-                        <div className="min-w-0">
-                          <p className="text-sm font-medium text-ink truncate">
-                            {member.name} {isSelf ? '(You)' : ''}
-                          </p>
-                          <p className="text-xs text-muted">
-                            {member.online
-                              ? isCloudMode
-                                ? 'Online · Cloud Sync'
-                                : 'Online at home'
-                              : 'Offline'}
-                          </p>
-                        </div>
+                        {isSelf ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              playCue('tap');
+                              setProfileName(currentMember.name);
+                              setProfileTone(currentMember.tone);
+                              setMemberNotice(null);
+                              setEditingSelf((prev) => !prev);
+                            }}
+                            className="min-h-[40px] px-3 theme-control bg-subtle text-xs font-medium text-ink hover:bg-edge inline-flex items-center gap-1.5 shrink-0"
+                          >
+                            <Pencil className="w-3.5 h-3.5 text-accent-ink" />
+                            <span>{editingSelf ? 'Close' : 'Edit'}</span>
+                          </button>
+                        ) : (
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {isConfirmingRemove ? (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={removingMemberId !== null}
+                                  onClick={() => void handleConfirmRemoveMember(member)}
+                                  className="min-h-[38px] px-3 theme-control bg-danger text-white text-xs font-medium disabled:opacity-50"
+                                >
+                                  {isRemovingThis ? 'Removing…' : 'Remove'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={removingMemberId !== null}
+                                  onClick={() => setConfirmRemoveMemberId(null)}
+                                  className="min-h-[38px] px-2.5 theme-control bg-subtle text-xs text-ink hover:bg-edge"
+                                >
+                                  Cancel
+                                </button>
+                              </>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => onStartDirectMessage(member.id)}
+                                  className="min-h-[40px] px-3 theme-control bg-subtle text-xs font-medium text-ink hover:bg-edge"
+                                >
+                                  Message
+                                </button>
+                                {canRemoveMembers && (
+                                  <button
+                                    type="button"
+                                    aria-label={`Remove ${member.name} from household`}
+                                    title={`Remove ${member.name}`}
+                                    onClick={() => {
+                                      playCue('tap');
+                                      setMemberNotice(null);
+                                      setConfirmRemoveMemberId(member.id);
+                                    }}
+                                    className="min-h-[40px] w-10 theme-control border border-edge bg-canvas text-danger-ink hover:bg-warn-soft inline-flex items-center justify-center"
+                                  >
+                                    <UserMinus className="w-4 h-4" />
+                                  </button>
+                                )}
+                              </>
+                            )}
+                          </div>
+                        )}
                       </div>
-                      {!isSelf && (
-                        <button
-                          type="button"
-                          onClick={() => onStartDirectMessage(member.id)}
-                          className="min-h-[40px] px-3.5 theme-control bg-subtle text-xs font-medium text-ink hover:bg-edge shrink-0"
+
+                      {isSelf && editingSelf && (
+                        <form
+                          onSubmit={(e) => void handleSaveProfile(e)}
+                          className="theme-control bg-canvas border border-edge p-3 space-y-3"
                         >
-                          Message
-                        </button>
+                          <div>
+                            <label className="block text-[11px] font-medium text-muted mb-1">
+                              Your Display Name
+                            </label>
+                            <input
+                              type="text"
+                              maxLength={32}
+                              value={profileName}
+                              onChange={(e) => setProfileName(e.target.value)}
+                              className="w-full min-h-[42px] px-3 theme-control bg-surface border border-edge text-sm text-ink focus:outline-none focus:ring-2 focus:ring-accent/30 focus:border-accent"
+                            />
+                          </div>
+                          <div>
+                            <p className="text-[11px] font-medium text-muted mb-1.5">Avatar Color</p>
+                            <div className="flex items-center gap-2 flex-wrap">
+                              {TONE_OPTIONS.map((t) => (
+                                <button
+                                  key={t}
+                                  type="button"
+                                  onClick={() => {
+                                    playCue('tap');
+                                    setProfileTone(t);
+                                  }}
+                                  aria-label={AVATAR_STYLES[t].label}
+                                  title={AVATAR_STYLES[t].label}
+                                  className={`w-9 h-9 rounded-full ${AVATAR_STYLES[t].bg} ${AVATAR_STYLES[t].text} flex items-center justify-center transition-transform ${
+                                    profileTone === t
+                                      ? 'ring-2 ring-accent ring-offset-2 ring-offset-canvas scale-105'
+                                      : 'opacity-80 hover:opacity-100'
+                                  }`}
+                                >
+                                  {profileTone === t && <Check className="w-4 h-4" />}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="submit"
+                              disabled={savingProfile}
+                              className="min-h-[40px] px-4 theme-control bg-accent text-on-accent text-xs font-semibold hover:bg-accent-hover disabled:opacity-50"
+                            >
+                              {savingProfile ? 'Saving…' : 'Save Profile'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={savingProfile}
+                              onClick={() => setEditingSelf(false)}
+                              className="min-h-[40px] px-3 theme-control bg-subtle text-xs font-medium text-ink"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </form>
                       )}
                     </div>
                   );
@@ -675,9 +971,220 @@ export const HomeVaultView: React.FC<HomeVaultViewProps> = ({
                   </div>
                 </div>
               )}
+              {!isCloudMode && onDownloadVaultBackup && onRestoreVaultBackup && (
+                <div className="pt-4 border-t border-edge space-y-3">
+                  <div className="flex items-start gap-2.5">
+                    <Archive className="w-4 h-4 text-accent-ink shrink-0 mt-0.5" />
+                    <div className="min-w-0">
+                      <h4 className="text-xs font-semibold text-ink uppercase tracking-wide">
+                        Full Vault Backup & Restore
+                      </h4>
+                      <p className="text-xs text-muted mt-0.5 leading-relaxed">
+                        Save or restore every room, message, family profile, photo, voice note, and
+                        file as a single portable <span className="font-mono-tabular">.zip</span>{' '}
+                        archive.
+                      </p>
+                    </div>
+                  </div>
+
+                  {backupNotice && (
+                    <div className="theme-control bg-accent-soft px-3 py-2 text-xs text-accent-ink font-medium">
+                      {backupNotice}
+                    </div>
+                  )}
+                  {backupError && (
+                    <div className="theme-control bg-warn-soft border border-warn-edge px-3 py-2 text-xs text-warn-ink">
+                      {backupError}
+                    </div>
+                  )}
+
+                  <input
+                    ref={restoreInputRef}
+                    type="file"
+                    accept=".zip,application/zip"
+                    onChange={(e) => {
+                      const picked = e.target.files?.[0] || null;
+                      setBackupError(null);
+                      setBackupNotice(null);
+                      setPendingRestoreFile(picked);
+                      e.target.value = '';
+                    }}
+                    className="hidden"
+                  />
+
+                  <div className="grid grid-cols-1 sm:flex sm:flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={downloadingBackup || restoringBackup}
+                      onClick={() => void handleDownloadBackupClick()}
+                      className="min-h-[44px] px-4 theme-control bg-accent text-on-accent text-sm font-medium hover:bg-accent-hover disabled:opacity-50 inline-flex items-center justify-center gap-2 transition-colors"
+                    >
+                      <Download className="w-4 h-4 shrink-0" />
+                      <span>
+                        {downloadingBackup ? 'Packaging Backup…' : 'Download Full Backup (.zip)'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={downloadingBackup || restoringBackup}
+                      onClick={() => {
+                        playCue('tap');
+                        restoreInputRef.current?.click();
+                      }}
+                      className="min-h-[44px] px-4 theme-control border border-edge bg-canvas text-ink text-sm font-medium hover:bg-subtle disabled:opacity-50 inline-flex items-center justify-center gap-2 transition-colors"
+                    >
+                      <Upload className="w-4 h-4 shrink-0 text-accent-ink" />
+                      <span>Restore Backup (.zip)</span>
+                    </button>
+                  </div>
+
+                  {pendingRestoreFile && (
+                    <div className="theme-control bg-warn-soft border border-warn-edge p-3 space-y-2">
+                      <p className="text-xs text-warn-ink leading-relaxed">
+                        Restore <span className="font-semibold">{pendingRestoreFile.name}</span> (
+                        {formatBytes(pendingRestoreFile.size)})? This replaces all current local
+                        chats, photos, and files on your Home Server.
+                      </p>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={restoringBackup}
+                          onClick={() => void handleConfirmRestore()}
+                          className="min-h-[38px] px-3.5 theme-control bg-warn text-white text-xs font-semibold disabled:opacity-50"
+                        >
+                          {restoringBackup ? 'Restoring…' : 'Confirm Restore'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={restoringBackup}
+                          onClick={() => setPendingRestoreFile(null)}
+                          className="min-h-[38px] px-3 theme-control bg-surface border border-edge text-xs font-medium text-ink"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </CollapsibleVaultCard>
 
-            {/* Collapsible 2: Home Network Protection (Home Server mode) */}
+            {/* Collapsible 2: Security & Household Passcode */}
+            <CollapsibleVaultCard
+              icon={<KeyRound className="w-5 h-5" />}
+              iconClassName="bg-accent-soft text-accent-ink"
+              title="Security & Household Passcode"
+              glyph="CIPHER"
+              summary={
+                isCloudMode
+                  ? 'Passcode derives your Cloud Sync room key'
+                  : 'Change household passcode and sign out other devices'
+              }
+              expanded={expandedSections.security}
+              onToggle={() => toggleSection('security')}
+            >
+              {isCloudMode ? (
+                <p className="text-xs text-muted leading-relaxed">
+                  In Cloud Sync mode, your shared household passcode is used to derive the private
+                  household ID. To switch passcodes in Cloud Sync, sign out and create a new
+                  household. In Home Server mode on Windows 11, you can rotate the passcode in
+                  place at any time.
+                </p>
+              ) : network?.passcodeSource === 'env' ? (
+                <p className="text-xs text-muted leading-relaxed">
+                  Your household passcode is locked by the{' '}
+                  <span className="font-mono-tabular text-ink">HOUSEHOLD_PASSCODE</span> environment
+                  variable on this PC. Update it there and restart Howl to change it.
+                </p>
+              ) : (
+                <form onSubmit={(e) => void handleChangePasscodeSubmit(e)} className="space-y-3">
+                  <p className="text-xs text-muted leading-relaxed">
+                    Changing the passcode immediately signs out all other connected phones and
+                    browsers. Your current device stays signed in automatically.
+                  </p>
+
+                  {passcodeNotice && (
+                    <div className="theme-control bg-accent-soft px-3 py-2 text-xs text-accent-ink font-medium">
+                      {passcodeNotice}
+                    </div>
+                  )}
+                  {passcodeError && (
+                    <div
+                      role="alert"
+                      className="theme-control bg-warn-soft border border-warn-edge px-3 py-2 text-xs text-warn-ink"
+                    >
+                      {passcodeError}
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-ink mb-1">
+                        Current Passcode
+                      </label>
+                      <input
+                        type="password"
+                        autoComplete="current-password"
+                        value={currentPasscode}
+                        onChange={(e) => setCurrentPasscode(e.target.value)}
+                        placeholder="Enter current passcode"
+                        className="w-full min-h-[44px] px-3 theme-control bg-canvas border border-edge text-sm text-ink focus:outline-none focus:ring-2 focus:ring-accent/30 focus:border-accent"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-ink mb-1">
+                        Household Name (optional)
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={48}
+                        value={householdNameInput}
+                        onChange={(e) => setHouseholdNameInput(e.target.value)}
+                        placeholder={householdName}
+                        className="w-full min-h-[44px] px-3 theme-control bg-canvas border border-edge text-sm text-ink focus:outline-none focus:ring-2 focus:ring-accent/30 focus:border-accent"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-ink mb-1">
+                        New Passcode (min 6 characters)
+                      </label>
+                      <input
+                        type="password"
+                        autoComplete="new-password"
+                        value={newPasscode}
+                        onChange={(e) => setNewPasscode(e.target.value)}
+                        placeholder="Choose a new passcode"
+                        className="w-full min-h-[44px] px-3 theme-control bg-canvas border border-edge text-sm text-ink focus:outline-none focus:ring-2 focus:ring-accent/30 focus:border-accent"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-ink mb-1">
+                        Confirm New Passcode
+                      </label>
+                      <input
+                        type="password"
+                        autoComplete="new-password"
+                        value={confirmNewPasscode}
+                        onChange={(e) => setConfirmNewPasscode(e.target.value)}
+                        placeholder="Re-enter new passcode"
+                        className="w-full min-h-[44px] px-3 theme-control bg-canvas border border-edge text-sm text-ink focus:outline-none focus:ring-2 focus:ring-accent/30 focus:border-accent"
+                      />
+                    </div>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={savingPasscode}
+                    className="min-h-[44px] px-4 theme-control bg-accent text-on-accent text-sm font-semibold hover:bg-accent-hover disabled:opacity-50"
+                  >
+                    {savingPasscode ? 'Updating Passcode…' : 'Update Passcode & Sign Out Others'}
+                  </button>
+                </form>
+              )}
+            </CollapsibleVaultCard>
+
+            {/* Collapsible 3: Home Network Protection (Home Server mode) */}
             {!isCloudMode && network && (
               <CollapsibleVaultCard
                 icon={<ShieldCheck className="w-5 h-5" />}

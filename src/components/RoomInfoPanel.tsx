@@ -1,5 +1,5 @@
-import React, {useState} from 'react';
-import {Download, FileText, Image as ImageIcon, Timer, Trash2, X} from 'lucide-react';
+import React, {useEffect, useState} from 'react';
+import {Download, FileText, Image as ImageIcon, Pin, Timer, Trash2, X} from 'lucide-react';
 import {useTheme} from '../hooks/useTheme';
 import {formatBytes} from '../lib/api';
 import {resolveServerUrl} from '../lib/serverEndpoint';
@@ -12,6 +12,7 @@ interface RoomInfoPanelProps {
   messages: ChatMessage[];
   onClose: () => void;
   onUpdateDefaultTtl: (ttl: SelfDestructSeconds) => Promise<void>;
+  onUpdatePinnedNote: (text: string | null) => Promise<void>;
   onClearRoomMedia: () => Promise<void>;
   onDeleteRoom: () => Promise<void>;
 }
@@ -21,14 +22,25 @@ export const RoomInfoPanel: React.FC<RoomInfoPanelProps> = ({
   messages,
   onClose,
   onUpdateDefaultTtl,
+  onUpdatePinnedNote,
   onClearRoomMedia,
   onDeleteRoom,
 }) => {
   const {preset, playCue} = useTheme();
   const [updatingTtl, setUpdatingTtl] = useState(false);
+  const [editingNote, setEditingNote] = useState(false);
+  const [noteDraft, setNoteDraft] = useState(channel.pinnedNote?.text || '');
+  const [savingNote, setSavingNote] = useState(false);
+  const [noteError, setNoteError] = useState<string | null>(null);
   const [confirmClearMedia, setConfirmClearMedia] = useState(false);
   const [confirmDeleteRoom, setConfirmDeleteRoom] = useState(false);
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    setNoteDraft(channel.pinnedNote?.text || '');
+    setEditingNote(false);
+    setNoteError(null);
+  }, [channel.id, channel.pinnedNote?.text]);
 
   const photos = messages.filter((m) => m.attachment?.isImage);
   const files = messages.filter((m) => m.attachment && !m.attachment.isImage);
@@ -40,6 +52,21 @@ export const RoomInfoPanel: React.FC<RoomInfoPanelProps> = ({
       await onUpdateDefaultTtl(next);
     } finally {
       setUpdatingTtl(false);
+    }
+  };
+
+  const handleSavePinnedNote = async (nextText: string | null) => {
+    setSavingNote(true);
+    setNoteError(null);
+    try {
+      await onUpdatePinnedNote(nextText);
+      playCue('tap');
+      setEditingNote(false);
+    } catch (err) {
+      playCue('alert');
+      setNoteError(err instanceof Error ? err.message : 'Could not update pinned note.');
+    } finally {
+      setSavingNote(false);
     }
   };
 
@@ -69,6 +96,90 @@ export const RoomInfoPanel: React.FC<RoomInfoPanelProps> = ({
           <p className="mt-2 text-xs text-muted font-mono-tabular">
             {messages.length} messages · {photos.length} photos · {files.length} files
           </p>
+        </div>
+
+        <hr className="border-edge" />
+
+        {/* Pinned Family Note */}
+        <div>
+          <div className="flex items-center justify-between gap-2 mb-2">
+            <span className="text-sm font-semibold text-ink inline-flex items-center gap-1.5">
+              <Pin className="w-4 h-4 text-accent-ink" />
+              <span>Pinned Family Note</span>
+            </span>
+            {!editingNote && (
+              <button
+                type="button"
+                onClick={() => {
+                  playCue('tap');
+                  setNoteDraft(channel.pinnedNote?.text || '');
+                  setEditingNote(true);
+                  setNoteError(null);
+                }}
+                className="text-xs font-medium text-accent-ink hover:underline"
+              >
+                {channel.pinnedNote?.text ? 'Edit' : 'Add Note'}
+              </button>
+            )}
+          </div>
+
+          {editingNote ? (
+            <div className="space-y-2">
+              <textarea
+                rows={3}
+                maxLength={600}
+                value={noteDraft}
+                onChange={(e) => setNoteDraft(e.target.value)}
+                placeholder="Wi-Fi password, dinner plan, flight times, reminders..."
+                className="w-full px-3 py-2 theme-control bg-canvas border border-edge text-xs text-ink placeholder:text-muted/70 focus:outline-none focus:ring-2 focus:ring-accent/30 focus:border-accent resize-none"
+              />
+              {noteError && <p className="text-xs text-warn-ink">{noteError}</p>}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={savingNote}
+                  onClick={() => void handleSavePinnedNote(noteDraft.trim() || null)}
+                  className="flex-1 min-h-[38px] theme-control bg-accent text-on-accent text-xs font-semibold hover:bg-accent-hover disabled:opacity-50"
+                >
+                  {savingNote ? 'Saving…' : 'Save Note'}
+                </button>
+                {channel.pinnedNote?.text && (
+                  <button
+                    type="button"
+                    disabled={savingNote}
+                    onClick={() => void handleSavePinnedNote(null)}
+                    className="min-h-[38px] px-3 theme-control bg-warn-soft text-warn-ink text-xs font-medium"
+                  >
+                    Clear
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={savingNote}
+                  onClick={() => {
+                    setEditingNote(false);
+                    setNoteError(null);
+                  }}
+                  className="min-h-[38px] px-3 theme-control bg-subtle text-ink text-xs font-medium"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          ) : channel.pinnedNote?.text ? (
+            <div className="theme-control bg-canvas border border-edge p-3 space-y-1.5">
+              <p className="text-xs text-ink whitespace-pre-wrap break-words leading-relaxed">
+                {channel.pinnedNote.text}
+              </p>
+              <p className="text-[11px] text-muted">
+                Pinned by {channel.pinnedNote.updatedBy}
+              </p>
+            </div>
+          ) : (
+            <p className="text-xs text-muted leading-relaxed">
+              Pin Wi-Fi details, grocery lists, or schedules to the top of this room for everyone.
+            </p>
+          )}
         </div>
 
         <hr className="border-edge" />

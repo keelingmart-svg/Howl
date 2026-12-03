@@ -21,23 +21,37 @@ import {
   writeBatch,
   type DocumentData,
 } from 'firebase/firestore';
+import {QUICK_REACTION_EMOJIS} from '../shared/types';
 import type {
+  ActiveCallInfo,
   AttachmentMeta,
   AvatarTone,
+  CallMediaMode,
+  CallParticipant,
+  CallSignalKind,
+  CallSignalPayload,
   Channel,
   ChatMessage,
   GalleryItem,
   Member,
+  MessageReplyRef,
+  PinnedNote,
   SelfDestructSeconds,
   StorageRoomBreakdown,
   StorageStats,
+  UploadProgressInfo,
 } from '../shared/types';
 import {formatVoicePreviewLabel, isAudioAttachment} from './audio';
 import {OperationType, auth, db, googleProvider, handleFirestoreError} from './firebase';
 
 const VALID_TONES: AvatarTone[] = ['pine', 'ochre', 'plum', 'slate', 'moss', 'berry'];
 const MAX_DATA_URL_LENGTH = 660000;
-const MAX_ATTACHMENT_BYTES = 490000;
+const MAX_INLINE_ATTACHMENT_BYTES = 480 * 1024;
+const MAX_CLOUD_UPLOAD_BYTES = 15 * 1024 * 1024; // 15 MB via chunked Firestore storage
+const CLOUD_CHUNK_RAW_BYTES = 420 * 1024; // ~560 KB base64 per chunk (< 1 MiB doc limit)
+const MAX_CALL_PARTICIPANTS = 6;
+const CALL_STALE_WINDOW_MS = 300_000; // Auto-expire abandoned calls with no server update for 5 minutes
+const CALL_OBSERVED_GRACE_MS = 90_000; // Keep calls alive for 90s after any live Firestore change regardless of clock skew
 const ONLINE_WINDOW_MS = 180_000;
 const TYPING_WINDOW_MS = 9_000;
 
@@ -56,8 +70,11 @@ export interface CloudSubscriptionCallbacks {
   onGallery: (items: GalleryItem[]) => void;
   onStorage: (stats: StorageStats) => void;
   onTyping: (typingByChannel: Record<string, Record<string, string>>) => void;
+  onCalls?: (callsByChannel: Record<string, ActiveCallInfo>) => void;
+  onCallError?: (message: string) => void;
   onNewMessage?: (message: ChatMessage, channel: Channel | null) => void;
   onConnectionState?: (connected: boolean) => void;
+  onRemovedFromHousehold?: () => void;
 }
 
 const attachmentDataCache = new Map<string, string>();
@@ -243,6 +260,19 @@ function docToMember(data: DocumentData): Member {
     online: onlineFlag,
     lastSeenAt,
     joinedAt: toEpochMs(data.joinedAt, Date.now()),
+    role: data.role === 'owner' ? 'owner' : 'member',
+  };
+}
+
+function parsePinnedNote(raw: unknown): PinnedNote | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const text = typeof obj.text === 'string' ? obj.text.trim() : '';
+  if (!text) return null;
+  return {
+    text: text.slice(0, 600),
+    updatedBy: typeof obj.updatedBy === 'string' && obj.updatedBy.trim() ? obj.updatedBy.trim() : 'Family',
+    updatedAt: toEpochMs(obj.updatedAt, Date.now()),
   };
 }
 
@@ -261,6 +291,7 @@ function docToChannel(data: DocumentData): Channel {
     lastMessagePreview: String(data.lastMessagePreview || ''),
     lastSenderName: String(data.lastSenderName || ''),
     isSystem: Boolean(data.isSystem),
+    pinnedNote: parsePinnedNote(data.pinnedNote),
   };
 }
 
@@ -270,6 +301,10 @@ function buildAttachmentMeta(raw: unknown): AttachmentMeta | null {
   const id = typeof obj.id === 'string' ? obj.id : '';
   if (!id) return null;
   const cachedDataUrl = attachmentDataCache.get(id) || '';
+  const chunkCount =
+    typeof obj.chunkCount === 'number' && Number.isFinite(obj.chunkCount) && obj.chunkCount > 0
+      ? Math.round(obj.chunkCount)
+      : undefined;
   return {
     id,
     originalName: String(obj.originalName || 'Attachment'),
@@ -277,7 +312,35 @@ function buildAttachmentMeta(raw: unknown): AttachmentMeta | null {
     sizeBytes: Number(obj.sizeBytes) || 0,
     isImage: Boolean(obj.isImage),
     downloadUrl: cachedDataUrl,
+    ...(chunkCount ? {chunkCount} : {}),
   };
+}
+
+function parseReplyTo(raw: unknown): MessageReplyRef | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const id = typeof obj.id === 'string' ? obj.id.trim() : '';
+  if (!id) return null;
+  return {
+    id,
+    senderName: typeof obj.senderName === 'string' && obj.senderName.trim() ? obj.senderName.trim().slice(0, 32) : 'Family',
+    textPreview: typeof obj.textPreview === 'string' ? obj.textPreview.slice(0, 160) : '',
+    hasAttachment: Boolean(obj.hasAttachment),
+  };
+}
+
+function parseReactions(raw: unknown): Record<string, string[]> {
+  if (!raw || typeof raw !== 'object') return {};
+  const result: Record<string, string[]> = {};
+  for (const [emoji, list] of Object.entries(raw as Record<string, unknown>)) {
+    if (!(QUICK_REACTION_EMOJIS as readonly string[]).includes(emoji)) continue;
+    if (!Array.isArray(list)) continue;
+    const clean = list.filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
+    if (clean.length > 0) {
+      result[emoji] = clean;
+    }
+  }
+  return result;
 }
 
 function docToMessage(data: DocumentData): ChatMessage {
@@ -289,32 +352,158 @@ function docToMessage(data: DocumentData): ChatMessage {
     senderTone: safeTone(data.senderTone),
     text: String(data.text || ''),
     attachment: buildAttachmentMeta(data.attachment),
+    replyTo: parseReplyTo(data.replyTo),
+    reactions: parseReactions(data.reactions),
     createdAt: toEpochMs(data.createdAt, Date.now()),
     editedAt: data.editedAt ? toEpochMs(data.editedAt) : null,
     expiresAt: typeof data.expiresAt === 'number' && data.expiresAt > 0 ? data.expiresAt : null,
   };
 }
 
-async function fetchAttachmentDataUrl(householdId: string, attachmentId: string): Promise<string | null> {
+function docToCallSession(
+  data: DocumentData,
+  options?: {skipStaleCheck?: boolean},
+): ActiveCallInfo | null {
+  const channelId = String(data.channelId || data.id || '');
+  if (!channelId) return null;
+  const rawParticipants = Array.isArray(data.participants) ? data.participants : [];
+  const participants: CallParticipant[] = rawParticipants
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((p) => ({
+      memberId: String(p.memberId || ''),
+      memberName: String(p.memberName || 'Family'),
+      memberTone: safeTone(p.memberTone),
+      joinedAt: typeof p.joinedAt === 'number' ? p.joinedAt : Date.now(),
+      muted: Boolean(p.muted),
+      cameraOff: Boolean(p.cameraOff),
+      screenSharing: Boolean(p.screenSharing),
+    }))
+    .filter((p) => p.memberId.length > 0);
+
+  if (participants.length === 0) return null;
+
+  const now = Date.now();
+  const startedAt = typeof data.startedAt === 'number' ? data.startedAt : now;
+  const hasServerTimestamp = Boolean(
+    data.updatedAt instanceof Timestamp ||
+      (data.updatedAt &&
+        typeof data.updatedAt === 'object' &&
+        typeof (data.updatedAt as {toMillis?: unknown}).toMillis === 'function'),
+  );
+  const serverUpdatedMs = hasServerTimestamp ? toEpochMs(data.updatedAt, now) : now;
+  const rawHeartbeatMs =
+    typeof data.lastHeartbeatAt === 'number' && data.lastHeartbeatAt > 0
+      ? data.lastHeartbeatAt
+      : serverUpdatedMs;
+  const lastHeartbeatAt = hasServerTimestamp ? serverUpdatedMs : Math.max(rawHeartbeatMs, startedAt);
+
+  // Only reject as a stale ghost call when BOTH the Firestore server timestamp and client heartbeat
+  // exceed the 5-minute window (avoids false drops from phone-to-phone clock skew or pending local writes).
+  if (
+    !options?.skipStaleCheck &&
+    hasServerTimestamp &&
+    now - serverUpdatedMs > CALL_STALE_WINDOW_MS &&
+    now - rawHeartbeatMs > CALL_STALE_WINDOW_MS
+  ) {
+    return null;
+  }
+
+  const allowedMemberIds = Array.isArray(data.allowedMemberIds)
+    ? data.allowedMemberIds.map((v) => String(v)).filter((v) => v.length > 0)
+    : undefined;
+
+  return {
+    channelId,
+    channelName: String(data.channelName || 'Family Call'),
+    channelType:
+      data.channelType === 'group' || data.channelType === 'room' || data.channelType === 'dm'
+        ? data.channelType
+        : 'room',
+    mode: data.mode === 'video' ? 'video' : 'audio',
+    startedById: String(data.startedById || participants[0].memberId),
+    startedByName: String(data.startedByName || participants[0].memberName),
+    startedAt,
+    lastHeartbeatAt,
+    allowedMemberIds,
+    participants,
+  };
+}
+
+function base64ToUint8Array(base64: string): Uint8Array {
+  const binary = atob(base64);
+  const len = binary.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function uint8ArrayToBase64(bytes: Uint8Array): string {
+  const step = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += step) {
+    const slice = bytes.subarray(i, Math.min(i + step, bytes.length));
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+export async function loadCloudAttachmentUrl(
+  householdId: string,
+  attachmentId: string,
+): Promise<string | null> {
   if (attachmentDataCache.has(attachmentId)) {
     return attachmentDataCache.get(attachmentId) || null;
   }
   const existingReq = attachmentPendingRequests.get(attachmentId);
   if (existingReq) return existingReq;
 
-  const path = `households/${householdId}/attachments/${attachmentId}`;
+  const attPath = `households/${householdId}/attachments/${attachmentId}`;
   const req = (async () => {
     try {
       const snap = await getDoc(doc(db, 'households', householdId, 'attachments', attachmentId));
       if (!snap.exists()) return null;
-      const dataUrl = String(snap.data()?.dataUrl || '');
+      const data = snap.data();
+      const dataUrl = String(data?.dataUrl || '');
       if (dataUrl) {
         attachmentDataCache.set(attachmentId, dataUrl);
         return dataUrl;
       }
+
+      const chunkCount = Number(data?.chunkCount || 0);
+      if (chunkCount > 0) {
+        const chunksSnap = await getDocs(
+          query(
+            collection(db, 'households', householdId, 'attachments', attachmentId, 'chunks'),
+            where('attachmentId', '==', attachmentId),
+          ),
+        );
+        const chunks = chunksSnap.docs
+          .map((d) => ({
+            index: Number(d.data()?.index ?? -1),
+            dataBase64: String(d.data()?.dataBase64 || ''),
+          }))
+          .filter((c) => c.index >= 0 && c.dataBase64.length > 0)
+          .sort((a, b) => a.index - b.index);
+
+        if (chunks.length === 0) return null;
+        const parts: Uint8Array<ArrayBuffer>[] = chunks.map((c) => {
+          const decoded = base64ToUint8Array(c.dataBase64);
+          const copy = new Uint8Array(new ArrayBuffer(decoded.byteLength));
+          copy.set(decoded);
+          return copy;
+        });
+        const mimeType = String(data?.mimeType || 'application/octet-stream');
+        const blob = new Blob(parts, {type: mimeType});
+        const objectUrl = URL.createObjectURL(blob);
+        attachmentDataCache.set(attachmentId, objectUrl);
+        return objectUrl;
+      }
+
       return null;
     } catch (error) {
-      handleFirestoreError(error, OperationType.GET, path);
+      handleFirestoreError(error, OperationType.GET, attPath);
     } finally {
       attachmentPendingRequests.delete(attachmentId);
     }
@@ -711,39 +900,217 @@ export function subscribeCloudHousehold(
   callbacks: CloudSubscriptionCallbacks,
 ): () => void {
   let latestChannels: Channel[] = [];
-  let latestRawMessages: ChatMessage[] = [];
-  let initialMessagesLoaded = false;
+  const sharedChannelMap = new Map<string, Channel>();
+  const dmChannelMap = new Map<string, Channel>();
+  const messagesByChannelMap = new Map<string, ChatMessage[]>();
+  const channelMsgUnsubs = new Map<string, () => void>();
+  const sharedCallsMap = new Map<string, ActiveCallInfo>();
+  const dmCallsMap = new Map<string, ActiveCallInfo>();
+  const callObservedAtMap = new Map<string, {signature: string; observedAt: number}>();
+  let sharedCallsInitialized = false;
+  let dmCallsInitialized = false;
+  const channelInitialLoaded = new Set<string>();
   const seenMessageIds = new Set<string>();
+  let latestRawTyping: Array<{channelId: string; memberId: string; memberName: string; updatedAt: number}> = [];
   let unmounted = false;
+
+  const buildCallSignature = (call: ActiveCallInfo) =>
+    `${call.startedAt}|${call.lastHeartbeatAt ?? 0}|${call.mode}|${call.participants
+      .map((p) => `${p.memberId}:${p.muted ? 1 : 0}:${p.cameraOff ? 1 : 0}:${p.screenSharing ? 1 : 0}`)
+      .join(',')}`;
+
+  const recordCallObservation = (call: ActiveCallInfo, forceFresh: boolean) => {
+    const signature = buildCallSignature(call);
+    const prev = callObservedAtMap.get(call.channelId);
+    if (forceFresh || !prev || prev.signature !== signature) {
+      callObservedAtMap.set(call.channelId, {signature, observedAt: Date.now()});
+    }
+  };
+
+  const isCallFresh = (call: ActiveCallInfo, now: number) => {
+    const observed = callObservedAtMap.get(call.channelId);
+    if (observed && now - observed.observedAt <= CALL_OBSERVED_GRACE_MS) {
+      return true;
+    }
+    const lastBeat = call.lastHeartbeatAt ?? call.startedAt;
+    return now - lastBeat <= CALL_STALE_WINDOW_MS;
+  };
+
+  const emitCalls = () => {
+    if (unmounted || !callbacks.onCalls) return;
+    const now = Date.now();
+    const accessibleIds = new Set(latestChannels.map((c) => c.id));
+    const result: Record<string, ActiveCallInfo> = {};
+
+    for (const [chId, call] of sharedCallsMap.entries()) {
+      if (!isCallFresh(call, now)) continue;
+      if (call.channelType !== 'dm' && call.participants.length > 0) {
+        result[chId] = call;
+      }
+    }
+    for (const [chId, call] of dmCallsMap.entries()) {
+      if (!isCallFresh(call, now)) continue;
+      const isAllowed =
+        Boolean(call.allowedMemberIds?.includes(currentUid)) || accessibleIds.has(chId);
+      if (isAllowed && call.participants.length > 0) {
+        result[chId] = call;
+      }
+    }
+    callbacks.onCalls(result);
+  };
+
+  const emitTyping = () => {
+    if (unmounted) return;
+    const now = Date.now();
+    const accessibleIds = new Set(latestChannels.map((c) => c.id));
+    const map: Record<string, Record<string, string>> = {};
+    for (const item of latestRawTyping) {
+      if (!accessibleIds.has(item.channelId)) continue;
+      if (now - item.updatedAt > TYPING_WINDOW_MS) continue;
+      if (!map[item.channelId]) map[item.channelId] = {};
+      map[item.channelId][item.memberId] = item.memberName;
+    }
+    callbacks.onTyping(map);
+  };
 
   const emitMessagesAndDerived = () => {
     if (unmounted) return;
     const now = Date.now();
-    const visibleMessages = latestRawMessages
-      .filter((m) => !m.expiresAt || m.expiresAt > now)
-      .map((m) => {
-        if (m.attachment && !m.attachment.downloadUrl) {
-          const cached = attachmentDataCache.get(m.attachment.id);
-          if (cached) {
-            return {...m, attachment: {...m.attachment, downloadUrl: cached}};
-          }
-        }
-        return m;
-      });
-
+    const accessibleIds = new Set(latestChannels.map((c) => c.id));
+    const visibleMessages: ChatMessage[] = [];
     const grouped: Record<string, ChatMessage[]> = {};
-    for (const msg of visibleMessages) {
-      if (!grouped[msg.channelId]) grouped[msg.channelId] = [];
-      grouped[msg.channelId].push(msg);
-    }
-    for (const list of Object.values(grouped)) {
-      list.sort((a, b) => a.createdAt - b.createdAt);
+
+    for (const [chId, list] of messagesByChannelMap.entries()) {
+      if (!accessibleIds.has(chId)) continue;
+      const hydrated = list
+        .filter((m) => !m.expiresAt || m.expiresAt > now)
+        .map((m) => {
+          if (m.attachment && !m.attachment.downloadUrl) {
+            const cached = attachmentDataCache.get(m.attachment.id);
+            if (cached) {
+              return {...m, attachment: {...m.attachment, downloadUrl: cached}};
+            }
+          }
+          return m;
+        })
+        .sort((a, b) => a.createdAt - b.createdAt);
+
+      grouped[chId] = hydrated;
+      visibleMessages.push(...hydrated);
     }
 
     callbacks.onMessagesByChannel(grouped);
     const {storage, gallery} = computeCloudStorageAndGallery(latestChannels, visibleMessages);
     callbacks.onStorage(storage);
     callbacks.onGallery(gallery);
+  };
+
+  const syncChannelSubscriptions = () => {
+    if (unmounted) return;
+    const merged = new Map<string, Channel>();
+    for (const ch of sharedChannelMap.values()) {
+      if (ch.type !== 'dm') merged.set(ch.id, ch);
+    }
+    for (const ch of dmChannelMap.values()) {
+      if (ch.type === 'dm' && ch.participantIds.includes(currentUid)) {
+        merged.set(ch.id, ch);
+      }
+    }
+
+    const sorted = Array.from(merged.values()).sort((a, b) => {
+      if (a.isSystem && !b.isSystem) return -1;
+      if (!a.isSystem && b.isSystem) return 1;
+      return b.lastMessageAt - a.lastMessageAt;
+    });
+    latestChannels = sorted;
+    callbacks.onChannels(sorted);
+
+    const activeIds = new Set(sorted.map((c) => c.id));
+
+    // Unsubscribe from any removed/inaccessible channels
+    for (const [chId, unsub] of Array.from(channelMsgUnsubs.entries())) {
+      if (!activeIds.has(chId)) {
+        unsub();
+        channelMsgUnsubs.delete(chId);
+        messagesByChannelMap.delete(chId);
+        channelInitialLoaded.delete(chId);
+      }
+    }
+
+    // Attach per-channel message listeners strictly for accessible channels
+    for (const ch of sorted) {
+      if (!channelMsgUnsubs.has(ch.id)) {
+        const msgPath = `households/${householdId}/messages`;
+        const unsub = onSnapshot(
+          query(
+            collection(db, 'households', householdId, 'messages'),
+            where('channelId', '==', ch.id),
+          ),
+          (snap) => {
+            if (unmounted) return;
+            callbacks.onConnectionState?.(true);
+            const mapped = snap.docs.map((d) => docToMessage(d.data()));
+            const isInitial = !channelInitialLoaded.has(ch.id);
+            const newlyAdded: ChatMessage[] = [];
+            for (const msg of mapped) {
+              if (!isInitial && !seenMessageIds.has(msg.id)) {
+                newlyAdded.push(msg);
+              }
+              seenMessageIds.add(msg.id);
+            }
+            channelInitialLoaded.add(ch.id);
+            messagesByChannelMap.set(ch.id, mapped);
+            emitMessagesAndDerived();
+
+            // Auto-hydrate inline attachments plus chunked images/audio (large chunked files load on-demand)
+            const autoHydrateIds = mapped
+              .filter((m) => {
+                if (!m.attachment || attachmentDataCache.has(m.attachment.id)) return false;
+                if (!m.attachment.chunkCount) return true;
+                return (
+                  m.attachment.isImage ||
+                  isAudioAttachment(m.attachment.mimeType, m.attachment.originalName)
+                );
+              })
+              .map((m) => m.attachment!.id);
+
+            if (autoHydrateIds.length > 0) {
+              void Promise.all(
+                autoHydrateIds.map((id) => loadCloudAttachmentUrl(householdId, id)),
+              ).then(() => {
+                emitMessagesAndDerived();
+              });
+            }
+
+            if (callbacks.onNewMessage && newlyAdded.length > 0) {
+              const targetCh = latestChannels.find((c) => c.id === ch.id) || null;
+              if (
+                targetCh &&
+                (targetCh.type !== 'dm' || targetCh.participantIds.includes(currentUid))
+              ) {
+                for (const msg of newlyAdded) {
+                  callbacks.onNewMessage(msg, targetCh);
+                }
+              }
+            }
+          },
+          (error) => {
+            if (unmounted) return;
+            const code = (error as {code?: string})?.code || '';
+            if (code === 'permission-denied' && !latestChannels.some((c) => c.id === ch.id)) {
+              return;
+            }
+            console.warn('[Howl Cloud] Message listener error:', code, ch.id, error);
+            handleFirestoreError(error, OperationType.LIST, msgPath);
+          },
+        );
+        channelMsgUnsubs.set(ch.id, unsub);
+      }
+    }
+
+    emitMessagesAndDerived();
+    emitTyping();
+    emitCalls();
   };
 
   const hhPath = `households/${householdId}`;
@@ -769,73 +1136,61 @@ export function subscribeCloudHousehold(
       const list = snap.docs
         .map((d) => docToMember(d.data()))
         .sort((a, b) => a.name.localeCompare(b.name));
+      if (!list.some((m) => m.id === currentUid)) {
+        callbacks.onRemovedFromHousehold?.();
+        return;
+      }
       callbacks.onMembers(list);
     },
     (error) => {
+      const code = (error as {code?: string})?.code || '';
+      if (code === 'permission-denied') {
+        callbacks.onRemovedFromHousehold?.();
+        return;
+      }
       handleFirestoreError(error, OperationType.LIST, membersPath);
     },
   );
 
+  // Split channel subscriptions: shared rooms/hearth + ONLY the current user's private DMs
   const channelsPath = `households/${householdId}/channels`;
-  const unsubChannels = onSnapshot(
-    query(collection(db, 'households', householdId, 'channels'), where('householdId', '==', householdId)),
+  const unsubSharedChannels = onSnapshot(
+    query(
+      collection(db, 'households', householdId, 'channels'),
+      where('type', 'in', ['group', 'room']),
+    ),
     (snap) => {
       callbacks.onConnectionState?.(true);
-      const list = snap.docs
-        .map((d) => docToChannel(d.data()))
-        .filter((ch) => ch.type !== 'dm' || ch.participantIds.includes(currentUid))
-        .sort((a, b) => {
-          if (a.isSystem && !b.isSystem) return -1;
-          if (!a.isSystem && b.isSystem) return 1;
-          return b.lastMessageAt - a.lastMessageAt;
-        });
-      latestChannels = list;
-      callbacks.onChannels(list);
-      emitMessagesAndDerived();
+      sharedChannelMap.clear();
+      for (const d of snap.docs) {
+        const ch = docToChannel(d.data());
+        sharedChannelMap.set(ch.id, ch);
+      }
+      syncChannelSubscriptions();
     },
     (error) => {
       handleFirestoreError(error, OperationType.LIST, channelsPath);
     },
   );
 
-  const messagesPath = `households/${householdId}/messages`;
-  const unsubMessages = onSnapshot(
-    query(collection(db, 'households', householdId, 'messages'), where('householdId', '==', householdId)),
+  const unsubMyDms = onSnapshot(
+    query(
+      collection(db, 'households', householdId, 'channels'),
+      where('participantIds', 'array-contains', currentUid),
+    ),
     (snap) => {
       callbacks.onConnectionState?.(true);
-      const mapped = snap.docs.map((d) => docToMessage(d.data()));
-      const newlyAdded: ChatMessage[] = [];
-      for (const msg of mapped) {
-        if (initialMessagesLoaded && !seenMessageIds.has(msg.id)) {
-          newlyAdded.push(msg);
-        }
-        seenMessageIds.add(msg.id);
-      }
-      initialMessagesLoaded = true;
-      latestRawMessages = mapped;
-      emitMessagesAndDerived();
-
-      // Hydrate any missing attachment payloads asynchronously
-      const missingAttIds = mapped
-        .filter((m) => m.attachment && !attachmentDataCache.has(m.attachment.id))
-        .map((m) => m.attachment!.id);
-      if (missingAttIds.length > 0) {
-        void Promise.all(missingAttIds.map((id) => fetchAttachmentDataUrl(householdId, id))).then(
-          () => {
-            emitMessagesAndDerived();
-          },
-        );
-      }
-
-      if (callbacks.onNewMessage && newlyAdded.length > 0) {
-        for (const msg of newlyAdded) {
-          const ch = latestChannels.find((c) => c.id === msg.channelId) || null;
-          callbacks.onNewMessage(msg, ch);
+      dmChannelMap.clear();
+      for (const d of snap.docs) {
+        const ch = docToChannel(d.data());
+        if (ch.type === 'dm' && ch.participantIds.includes(currentUid)) {
+          dmChannelMap.set(ch.id, ch);
         }
       }
+      syncChannelSubscriptions();
     },
     (error) => {
-      handleFirestoreError(error, OperationType.LIST, messagesPath);
+      handleFirestoreError(error, OperationType.LIST, channelsPath);
     },
   );
 
@@ -843,29 +1198,100 @@ export function subscribeCloudHousehold(
   const unsubTyping = onSnapshot(
     query(collection(db, 'households', householdId, 'typing'), where('householdId', '==', householdId)),
     (snap) => {
-      const now = Date.now();
-      const map: Record<string, Record<string, string>> = {};
+      const next: Array<{channelId: string; memberId: string; memberName: string; updatedAt: number}> = [];
       for (const d of snap.docs) {
         const data = d.data();
-        const updatedAt = toEpochMs(data.updatedAt, 0);
-        if (!data.isTyping || now - updatedAt > TYPING_WINDOW_MS) continue;
+        if (!data.isTyping) continue;
         const chId = String(data.channelId || '');
         const memberId = String(data.memberId || '');
         const memberName = String(data.memberName || '');
+        const updatedAt = toEpochMs(data.updatedAt, 0);
         if (!chId || !memberId || !memberName) continue;
-        if (!map[chId]) map[chId] = {};
-        map[chId][memberId] = memberName;
+        next.push({channelId: chId, memberId, memberName, updatedAt});
       }
-      callbacks.onTyping(map);
+      latestRawTyping = next;
+      emitTyping();
     },
     (error) => {
       handleFirestoreError(error, OperationType.LIST, typingPath);
     },
   );
 
-  // Re-evaluate expiring messages every 5 seconds in memory
+  // Split collection-level call subscriptions (mirrors channels: shared rooms + ONLY current user's DMs)
+  const unsubSharedCalls = callbacks.onCalls
+    ? onSnapshot(
+        query(
+          collection(db, 'households', householdId, 'calls'),
+          where('channelType', 'in', ['group', 'room']),
+        ),
+        (snap) => {
+          if (unmounted) return;
+          callbacks.onConnectionState?.(true);
+          const liveChangedIds = new Set(
+            snap
+              .docChanges()
+              .filter((c) => c.type === 'added' || c.type === 'modified')
+              .map((c) => c.doc.id),
+          );
+          sharedCallsMap.clear();
+          for (const d of snap.docs) {
+            const isLiveEvent = sharedCallsInitialized && liveChangedIds.has(d.id);
+            const parsed = docToCallSession(d.data(), {skipStaleCheck: isLiveEvent});
+            if (parsed && parsed.channelType !== 'dm') {
+              sharedCallsMap.set(parsed.channelId, parsed);
+              recordCallObservation(parsed, isLiveEvent);
+            }
+          }
+          sharedCallsInitialized = true;
+          emitCalls();
+        },
+        (error) => {
+          if (unmounted) return;
+          console.warn('[Howl Cloud] Shared calls listener error:', error);
+          callbacks.onCallError?.('Could not sync household calls. Reconnecting…');
+        },
+      )
+    : () => {};
+
+  const unsubDmCalls = callbacks.onCalls
+    ? onSnapshot(
+        query(
+          collection(db, 'households', householdId, 'calls'),
+          where('allowedMemberIds', 'array-contains', currentUid),
+        ),
+        (snap) => {
+          if (unmounted) return;
+          callbacks.onConnectionState?.(true);
+          const liveChangedIds = new Set(
+            snap
+              .docChanges()
+              .filter((c) => c.type === 'added' || c.type === 'modified')
+              .map((c) => c.doc.id),
+          );
+          dmCallsMap.clear();
+          for (const d of snap.docs) {
+            const isLiveEvent = dmCallsInitialized && liveChangedIds.has(d.id);
+            const parsed = docToCallSession(d.data(), {skipStaleCheck: isLiveEvent});
+            if (parsed && parsed.allowedMemberIds?.includes(currentUid)) {
+              dmCallsMap.set(parsed.channelId, parsed);
+              recordCallObservation(parsed, isLiveEvent);
+            }
+          }
+          dmCallsInitialized = true;
+          emitCalls();
+        },
+        (error) => {
+          if (unmounted) return;
+          console.warn('[Howl Cloud] DM calls listener error:', error);
+          callbacks.onCallError?.('Could not sync private 1-on-1 calls. Reconnecting…');
+        },
+      )
+    : () => {};
+
+  // Re-evaluate expiring messages and stale calls every 5 seconds in memory
   const expiryTimer = window.setInterval(() => {
     emitMessagesAndDerived();
+    emitCalls();
   }, 5000);
 
   // Keep member presence warm every 60 seconds
@@ -881,9 +1307,15 @@ export function subscribeCloudHousehold(
     window.clearInterval(presenceTimer);
     unsubHousehold();
     unsubMembers();
-    unsubChannels();
-    unsubMessages();
+    unsubSharedChannels();
+    unsubMyDms();
     unsubTyping();
+    unsubSharedCalls();
+    unsubDmCalls();
+    for (const unsub of channelMsgUnsubs.values()) {
+      unsub();
+    }
+    channelMsgUnsubs.clear();
   };
 }
 
@@ -893,6 +1325,7 @@ export async function sendCloudMessage(params: {
   member: Member;
   text: string;
   ttlSeconds: SelfDestructSeconds;
+  replyTo?: MessageReplyRef | null;
 }): Promise<void> {
   const cleanText = params.text.trim().slice(0, 4000);
   if (!cleanText) {
@@ -903,6 +1336,14 @@ export async function sendCloudMessage(params: {
   const nowTs = serverTimestamp();
   const expiresAt = params.ttlSeconds > 0 ? Date.now() + params.ttlSeconds * 1000 : null;
   const preview = cleanText.replace(/\s+/g, ' ').slice(0, 140);
+  const cleanReply = params.replyTo
+    ? {
+        id: params.replyTo.id,
+        senderName: params.replyTo.senderName.slice(0, 32) || 'Family',
+        textPreview: params.replyTo.textPreview.slice(0, 160),
+        hasAttachment: Boolean(params.replyTo.hasAttachment),
+      }
+    : null;
 
   const batch = writeBatch(db);
   batch.set(doc(db, 'households', params.householdId, 'messages', msgId), {
@@ -914,6 +1355,8 @@ export async function sendCloudMessage(params: {
     senderTone: safeTone(params.member.tone),
     text: cleanText,
     attachment: null,
+    replyTo: cleanReply,
+    reactions: {},
     createdAt: nowTs,
     updatedAt: nowTs,
     editedAt: null,
@@ -947,9 +1390,10 @@ async function compressImageForCloud(file: File): Promise<{
   dataUrl: string;
   mimeType: string;
   sizeBytes: number;
-}> {
+} | null> {
+  if (file.type === 'image/gif') return null; // Preserve animated GIFs via chunked upload
   const originalDataUrl = await fileToDataUrl(file);
-  if (originalDataUrl.length <= MAX_DATA_URL_LENGTH && file.size <= MAX_ATTACHMENT_BYTES) {
+  if (originalDataUrl.length <= MAX_DATA_URL_LENGTH && file.size <= MAX_INLINE_ATTACHMENT_BYTES) {
     return {
       dataUrl: originalDataUrl,
       mimeType: file.type || 'image/jpeg',
@@ -957,41 +1401,45 @@ async function compressImageForCloud(file: File): Promise<{
     };
   }
 
-  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-    const el = new Image();
-    el.onload = () => resolve(el);
-    el.onerror = () => reject(new Error('Could not decode photo for Cloud Sync compression.'));
-    el.src = originalDataUrl;
-  });
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Could not decode photo.'));
+      el.src = originalDataUrl;
+    });
 
-  const maxDims = [1280, 960, 720, 540];
-  const qualities = [0.8, 0.68, 0.54, 0.4];
+    const maxDims = [1440, 1120, 840];
+    const qualities = [0.82, 0.7, 0.56];
 
-  for (const maxDim of maxDims) {
-    const scale = Math.min(1, maxDim / Math.max(img.width, img.height, 1));
-    const width = Math.max(1, Math.round(img.width * scale));
-    const height = Math.max(1, Math.round(img.height * scale));
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) break;
-    ctx.drawImage(img, 0, 0, width, height);
+    for (const maxDim of maxDims) {
+      const scale = Math.min(1, maxDim / Math.max(img.width, img.height, 1));
+      const width = Math.max(1, Math.round(img.width * scale));
+      const height = Math.max(1, Math.round(img.height * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) break;
+      ctx.drawImage(img, 0, 0, width, height);
 
-    for (const quality of qualities) {
-      const encoded = canvas.toDataURL('image/jpeg', quality);
-      if (encoded.length <= MAX_DATA_URL_LENGTH) {
-        const estimatedBytes = Math.round((encoded.length * 3) / 4);
-        return {
-          dataUrl: encoded,
-          mimeType: 'image/jpeg',
-          sizeBytes: Math.min(estimatedBytes, 690000),
-        };
+      for (const quality of qualities) {
+        const encoded = canvas.toDataURL('image/jpeg', quality);
+        if (encoded.length <= MAX_DATA_URL_LENGTH) {
+          const estimatedBytes = Math.round((encoded.length * 3) / 4);
+          return {
+            dataUrl: encoded,
+            mimeType: 'image/jpeg',
+            sizeBytes: Math.min(estimatedBytes, 690000),
+          };
+        }
       }
     }
+  } catch {
+    return null;
   }
 
-  throw new Error('This photo is too large for Cloud Sync even after compression. Try a smaller image.');
+  return null;
 }
 
 export async function uploadCloudAttachment(params: {
@@ -1001,42 +1449,49 @@ export async function uploadCloudAttachment(params: {
   file: File;
   caption: string;
   ttlSeconds: SelfDestructSeconds;
+  replyTo?: MessageReplyRef | null;
+  onProgress?: (progress: UploadProgressInfo) => void;
 }): Promise<void> {
+  if (params.file.size > MAX_CLOUD_UPLOAD_BYTES) {
+    throw new Error(
+      'File exceeds the 15 MB Cloud Sync limit. Switch to Home Server mode to transfer files up to 500 MB.',
+    );
+  }
+
   const isImage = params.file.type.startsWith('image/');
   const isAudio = !isImage && isAudioAttachment(params.file.type, params.file.name);
-  let dataUrl = '';
+  const originalName = (
+    params.file.name || (isImage ? 'photo.jpg' : isAudio ? 'voice-note.webm' : 'file')
+  ).slice(0, 160);
+
+  let inlineDataUrl = '';
   let mimeType = params.file.type || 'application/octet-stream';
   let sizeBytes = params.file.size;
+  let useChunked = false;
 
   if (isImage) {
     const compressed = await compressImageForCloud(params.file);
-    dataUrl = compressed.dataUrl;
-    mimeType = compressed.mimeType;
-    sizeBytes = compressed.sizeBytes;
+    if (compressed) {
+      inlineDataUrl = compressed.dataUrl;
+      mimeType = compressed.mimeType;
+      sizeBytes = compressed.sizeBytes;
+    } else {
+      useChunked = true;
+    }
+  } else if (params.file.size <= MAX_INLINE_ATTACHMENT_BYTES) {
+    const encoded = await fileToDataUrl(params.file);
+    if (encoded.length <= MAX_DATA_URL_LENGTH) {
+      inlineDataUrl = encoded;
+    } else {
+      useChunked = true;
+    }
   } else {
-    if (params.file.size > MAX_ATTACHMENT_BYTES) {
-      throw new Error(
-        isAudio
-          ? 'Voice message is too long for Cloud Sync (max ~2 minutes). Try a shorter recording.'
-          : 'Cloud Sync supports non-image files up to 480 KB. Switch to optional Home Server mode for larger local files.',
-      );
-    }
-    dataUrl = await fileToDataUrl(params.file);
-    if (dataUrl.length > MAX_DATA_URL_LENGTH) {
-      throw new Error(
-        isAudio
-          ? 'Voice message exceeded Cloud Sync size limit. Try a slightly shorter recording.'
-          : 'Selected file exceeds Cloud Sync attachment size limit.',
-      );
-    }
+    useChunked = true;
   }
 
   const attId = randomId('att');
   const msgId = randomId('msg');
   const cleanCaption = params.caption.trim().slice(0, 4000);
-  const originalName = (
-    params.file.name || (isImage ? 'photo.jpg' : isAudio ? 'voice-note.webm' : 'file')
-  ).slice(0, 160);
   const nowTs = serverTimestamp();
   const expiresAt = params.ttlSeconds > 0 ? Date.now() + params.ttlSeconds * 1000 : null;
   const preview = (
@@ -1047,55 +1502,207 @@ export async function uploadCloudAttachment(params: {
         ? formatVoicePreviewLabel(originalName)
         : `File · ${originalName}`)
   ).slice(0, 140);
+  const cleanReply = params.replyTo
+    ? {
+        id: params.replyTo.id,
+        senderName: params.replyTo.senderName.slice(0, 32) || 'Family',
+        textPreview: params.replyTo.textPreview.slice(0, 160),
+        hasAttachment: Boolean(params.replyTo.hasAttachment),
+      }
+    : null;
 
-  attachmentDataCache.set(attId, dataUrl);
+  const clampedSize = Math.max(0, Math.min(Math.round(sizeBytes), MAX_CLOUD_UPLOAD_BYTES));
 
-  const batch = writeBatch(db);
-  batch.set(doc(db, 'households', params.householdId, 'attachments', attId), {
-    id: attId,
-    householdId: params.householdId,
-    channelId: params.channelId,
-    senderId: params.member.id,
-    originalName,
-    mimeType: mimeType.slice(0, 120),
-    sizeBytes: Math.max(0, Math.min(Math.round(sizeBytes), 700000)),
-    isImage,
-    dataUrl,
-    createdAt: nowTs,
-  });
+  if (!useChunked) {
+    params.onProgress?.({
+      fileName: originalName,
+      loadedBytes: Math.round(clampedSize * 0.5),
+      totalBytes: clampedSize,
+      percent: 50,
+      phase: 'uploading',
+    });
 
-  batch.set(doc(db, 'households', params.householdId, 'messages', msgId), {
-    id: msgId,
-    householdId: params.householdId,
-    channelId: params.channelId,
-    senderId: params.member.id,
-    senderName: params.member.name.slice(0, 32),
-    senderTone: safeTone(params.member.tone),
-    text: cleanCaption,
-    attachment: {
+    attachmentDataCache.set(attId, inlineDataUrl);
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'households', params.householdId, 'attachments', attId), {
       id: attId,
+      householdId: params.householdId,
+      channelId: params.channelId,
+      senderId: params.member.id,
       originalName,
       mimeType: mimeType.slice(0, 120),
-      sizeBytes: Math.max(0, Math.min(Math.round(sizeBytes), 700000)),
+      sizeBytes: clampedSize,
       isImage,
-    },
-    createdAt: nowTs,
-    updatedAt: nowTs,
-    editedAt: null,
-    expiresAt,
-  });
+      dataUrl: inlineDataUrl,
+      chunkCount: 0,
+      createdAt: nowTs,
+    });
 
-  batch.update(doc(db, 'households', params.householdId, 'channels', params.channelId), {
-    lastMessageAt: nowTs,
-    lastMessagePreview: preview,
-    lastSenderName: params.member.name.slice(0, 32),
-    updatedAt: nowTs,
+    batch.set(doc(db, 'households', params.householdId, 'messages', msgId), {
+      id: msgId,
+      householdId: params.householdId,
+      channelId: params.channelId,
+      senderId: params.member.id,
+      senderName: params.member.name.slice(0, 32),
+      senderTone: safeTone(params.member.tone),
+      text: cleanCaption,
+      attachment: {
+        id: attId,
+        originalName,
+        mimeType: mimeType.slice(0, 120),
+        sizeBytes: clampedSize,
+        isImage,
+      },
+      replyTo: cleanReply,
+      reactions: {},
+      createdAt: nowTs,
+      updatedAt: nowTs,
+      editedAt: null,
+      expiresAt,
+    });
+
+    batch.update(doc(db, 'households', params.householdId, 'channels', params.channelId), {
+      lastMessageAt: nowTs,
+      lastMessagePreview: preview,
+      lastSenderName: params.member.name.slice(0, 32),
+      updatedAt: nowTs,
+    });
+
+    try {
+      await batch.commit();
+      params.onProgress?.({
+        fileName: originalName,
+        loadedBytes: clampedSize,
+        totalBytes: clampedSize,
+        percent: 100,
+        phase: 'finalizing',
+      });
+    } catch (error) {
+      handleFirestoreError(
+        error,
+        OperationType.WRITE,
+        `households/${params.householdId}/messages/${msgId}`,
+      );
+    }
+    return;
+  }
+
+  // Chunked Cloud Sync upload (up to 15 MB)
+  const totalChunks = Math.ceil(params.file.size / CLOUD_CHUNK_RAW_BYTES);
+  if (totalChunks > 40) {
+    throw new Error('File exceeds the 15 MB Cloud Sync limit.');
+  }
+
+  const attRef = doc(db, 'households', params.householdId, 'attachments', attId);
+  params.onProgress?.({
+    fileName: originalName,
+    loadedBytes: 0,
+    totalBytes: params.file.size,
+    percent: 2,
+    phase: 'uploading',
   });
 
   try {
+    await setDoc(attRef, {
+      id: attId,
+      householdId: params.householdId,
+      channelId: params.channelId,
+      senderId: params.member.id,
+      originalName,
+      mimeType: mimeType.slice(0, 120),
+      sizeBytes: clampedSize,
+      isImage,
+      dataUrl: '',
+      chunkCount: totalChunks,
+      createdAt: nowTs,
+    });
+
+    let uploadedBytes = 0;
+    for (let index = 0; index < totalChunks; index += 1) {
+      const start = index * CLOUD_CHUNK_RAW_BYTES;
+      const end = Math.min(start + CLOUD_CHUNK_RAW_BYTES, params.file.size);
+      const sliceBuf = await params.file.slice(start, end).arrayBuffer();
+      const base64Chunk = uint8ArrayToBase64(new Uint8Array(sliceBuf));
+      await setDoc(
+        doc(db, 'households', params.householdId, 'attachments', attId, 'chunks', String(index)),
+        {
+          index,
+          householdId: params.householdId,
+          channelId: params.channelId,
+          attachmentId: attId,
+          senderId: params.member.id,
+          dataBase64: base64Chunk,
+          createdAt: nowTs,
+        },
+      );
+      uploadedBytes = end;
+      const pct = Math.min(96, Math.max(4, Math.round((uploadedBytes / params.file.size) * 95)));
+      params.onProgress?.({
+        fileName: originalName,
+        loadedBytes: uploadedBytes,
+        totalBytes: params.file.size,
+        percent: pct,
+        phase: 'uploading',
+      });
+    }
+
+    params.onProgress?.({
+      fileName: originalName,
+      loadedBytes: params.file.size,
+      totalBytes: params.file.size,
+      percent: 98,
+      phase: 'finalizing',
+    });
+
+    // Cache local Object URL immediately for instant preview on the sender's device
+    attachmentDataCache.set(attId, URL.createObjectURL(params.file));
+
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'households', params.householdId, 'messages', msgId), {
+      id: msgId,
+      householdId: params.householdId,
+      channelId: params.channelId,
+      senderId: params.member.id,
+      senderName: params.member.name.slice(0, 32),
+      senderTone: safeTone(params.member.tone),
+      text: cleanCaption,
+      attachment: {
+        id: attId,
+        originalName,
+        mimeType: mimeType.slice(0, 120),
+        sizeBytes: clampedSize,
+        isImage,
+        chunkCount: totalChunks,
+      },
+      replyTo: cleanReply,
+      reactions: {},
+      createdAt: nowTs,
+      updatedAt: nowTs,
+      editedAt: null,
+      expiresAt,
+    });
+
+    batch.update(doc(db, 'households', params.householdId, 'channels', params.channelId), {
+      lastMessageAt: nowTs,
+      lastMessagePreview: preview,
+      lastSenderName: params.member.name.slice(0, 32),
+      updatedAt: nowTs,
+    });
+
     await batch.commit();
+    params.onProgress?.({
+      fileName: originalName,
+      loadedBytes: params.file.size,
+      totalBytes: params.file.size,
+      percent: 100,
+      phase: 'finalizing',
+    });
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `households/${params.householdId}/messages/${msgId}`);
+    handleFirestoreError(
+      error,
+      OperationType.WRITE,
+      `households/${params.householdId}/attachments/${attId}`,
+    );
   }
 }
 
@@ -1126,12 +1733,41 @@ export async function deleteCloudMessage(params: {
 }): Promise<void> {
   const path = `households/${params.householdId}/messages/${params.message.id}`;
   try {
+    const attId = params.message.attachment?.id;
+    if (attId) {
+      // Remove any chunk sub-documents before deleting the parent attachment
+      try {
+        const chunksSnap = await getDocs(
+          query(
+            collection(db, 'households', params.householdId, 'attachments', attId, 'chunks'),
+            where('attachmentId', '==', attId),
+          ),
+        );
+        if (!chunksSnap.empty) {
+          const chunkBatch = writeBatch(db);
+          for (const d of chunksSnap.docs) {
+            chunkBatch.delete(d.ref);
+          }
+          await chunkBatch.commit();
+        }
+      } catch {
+        // Ignore if no chunks exist
+      }
+      const cached = attachmentDataCache.get(attId);
+      if (cached && cached.startsWith('blob:')) {
+        try {
+          URL.revokeObjectURL(cached);
+        } catch {
+          // Ignore revoke errors
+        }
+      }
+      attachmentDataCache.delete(attId);
+    }
+
     const batch = writeBatch(db);
     batch.delete(doc(db, 'households', params.householdId, 'messages', params.message.id));
-    if (params.message.attachment?.id) {
-      batch.delete(
-        doc(db, 'households', params.householdId, 'attachments', params.message.attachment.id),
-      );
+    if (attId) {
+      batch.delete(doc(db, 'households', params.householdId, 'attachments', attId));
     }
     await batch.commit();
   } catch (error) {
@@ -1311,42 +1947,73 @@ export async function runCloudCleanup(params: {
     | {action: 'clear_room_media'; channelId: string};
 }): Promise<{removedCount: number; freedBytes: number}> {
   const path = `households/${params.householdId}/messages`;
-  let snap;
-  try {
-    snap = await getDocs(
-      query(
-        collection(db, 'households', params.householdId, 'messages'),
-        where('householdId', '==', params.householdId),
-      ),
-    );
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
+  let targetChannelIds: string[] = [];
+
+  if (params.payload.action === 'clear_room_media') {
+    targetChannelIds = [params.payload.channelId];
+  } else {
+    try {
+      const [sharedSnap, dmSnap] = await Promise.all([
+        getDocs(
+          query(
+            collection(db, 'households', params.householdId, 'channels'),
+            where('type', 'in', ['group', 'room']),
+          ),
+        ),
+        getDocs(
+          query(
+            collection(db, 'households', params.householdId, 'channels'),
+            where('participantIds', 'array-contains', params.currentUid),
+          ),
+        ),
+      ]);
+      const idSet = new Set<string>();
+      for (const d of sharedSnap.docs) idSet.add(d.id);
+      for (const d of dmSnap.docs) idSet.add(d.id);
+      targetChannelIds = Array.from(idSet);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, `households/${params.householdId}/channels`);
+    }
   }
 
   const now = Date.now();
   const candidates: ChatMessage[] = [];
 
-  for (const d of snap.docs) {
-    const msg = docToMessage(d.data());
-    const canDelete =
-      params.role === 'owner' ||
-      msg.senderId === params.currentUid ||
-      (msg.expiresAt !== null && msg.expiresAt <= now);
+  for (const chId of targetChannelIds) {
+    let snap;
+    try {
+      snap = await getDocs(
+        query(
+          collection(db, 'households', params.householdId, 'messages'),
+          where('channelId', '==', chId),
+        ),
+      );
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, path);
+    }
 
-    if (!canDelete) continue;
+    for (const d of snap.docs) {
+      const msg = docToMessage(d.data());
+      const canDelete =
+        params.role === 'owner' ||
+        msg.senderId === params.currentUid ||
+        (msg.expiresAt !== null && msg.expiresAt <= now);
 
-    if (params.payload.action === 'purge_expired') {
-      if (msg.expiresAt !== null && msg.expiresAt <= now) {
-        candidates.push(msg);
-      }
-    } else if (params.payload.action === 'older_than_days') {
-      const cutoff = now - params.payload.days * 86_400_000;
-      if (msg.attachment && msg.createdAt < cutoff) {
-        candidates.push(msg);
-      }
-    } else if (params.payload.action === 'clear_room_media') {
-      if (msg.channelId === params.payload.channelId && msg.attachment) {
-        candidates.push(msg);
+      if (!canDelete) continue;
+
+      if (params.payload.action === 'purge_expired') {
+        if (msg.expiresAt !== null && msg.expiresAt <= now) {
+          candidates.push(msg);
+        }
+      } else if (params.payload.action === 'older_than_days') {
+        const cutoff = now - params.payload.days * 86_400_000;
+        if (msg.attachment && msg.createdAt < cutoff) {
+          candidates.push(msg);
+        }
+      } else if (params.payload.action === 'clear_room_media') {
+        if (msg.channelId === params.payload.channelId && msg.attachment) {
+          candidates.push(msg);
+        }
       }
     }
   }
@@ -1365,4 +2032,456 @@ export async function runCloudCleanup(params: {
   }
 
   return {removedCount, freedBytes};
+}
+
+export async function removeCloudMember(params: {
+  householdId: string;
+  targetMemberId: string;
+}): Promise<void> {
+  const targetId = params.targetMemberId.trim();
+  if (!targetId) {
+    throw new Error('Invalid family member ID.');
+  }
+  const memberPath = `households/${params.householdId}/members/${targetId}`;
+  try {
+    await deleteDoc(doc(db, 'households', params.householdId, 'members', targetId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, memberPath);
+  }
+}
+
+export async function toggleCloudReaction(params: {
+  householdId: string;
+  message: ChatMessage;
+  memberId: string;
+  emoji: string;
+}): Promise<void> {
+  if (!(QUICK_REACTION_EMOJIS as readonly string[]).includes(params.emoji)) {
+    throw new Error('Unsupported reaction emoji.');
+  }
+  const nextReactions: Record<string, string[]> = {...(params.message.reactions || {})};
+  const currentList = Array.isArray(nextReactions[params.emoji])
+    ? [...nextReactions[params.emoji]]
+    : [];
+  const idx = currentList.indexOf(params.memberId);
+  if (idx >= 0) {
+    currentList.splice(idx, 1);
+  } else {
+    currentList.push(params.memberId);
+  }
+  if (currentList.length === 0) {
+    delete nextReactions[params.emoji];
+  } else {
+    nextReactions[params.emoji] = currentList;
+  }
+
+  const msgPath = `households/${params.householdId}/messages/${params.message.id}`;
+  try {
+    await updateDoc(doc(db, 'households', params.householdId, 'messages', params.message.id), {
+      reactions: nextReactions,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, msgPath);
+  }
+}
+
+export async function updateCloudPinnedNote(params: {
+  householdId: string;
+  channelId: string;
+  memberName: string;
+  text: string | null;
+}): Promise<void> {
+  const clean = typeof params.text === 'string' ? params.text.trim().slice(0, 600) : '';
+  const pinnedNote: PinnedNote | null = clean
+    ? {
+        text: clean,
+        updatedBy: (params.memberName || 'Family').trim().slice(0, 32) || 'Family',
+        updatedAt: Date.now(),
+      }
+    : null;
+  const chPath = `households/${params.householdId}/channels/${params.channelId}`;
+  try {
+    await updateDoc(doc(db, 'households', params.householdId, 'channels', params.channelId), {
+      pinnedNote,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, chPath);
+  }
+}
+
+export async function updateCloudProfile(params: {
+  householdId: string;
+  uid: string;
+  name: string;
+  tone: AvatarTone;
+}): Promise<void> {
+  const cleanName = params.name.trim().slice(0, 32);
+  if (!cleanName) {
+    throw new Error('Display name must be between 1 and 32 characters.');
+  }
+  const cleanTone = safeTone(params.tone);
+  const nowTs = serverTimestamp();
+  const batch = writeBatch(db);
+  batch.update(doc(db, 'households', params.householdId, 'members', params.uid), {
+    name: cleanName,
+    tone: cleanTone,
+    updatedAt: nowTs,
+  });
+  batch.set(
+    doc(db, 'users', params.uid),
+    {
+      uid: params.uid,
+      activeHouseholdId: params.householdId,
+      displayName: cleanName,
+      tone: cleanTone,
+      updatedAt: nowTs,
+    },
+    {merge: true},
+  );
+  try {
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(
+      error,
+      OperationType.UPDATE,
+      `households/${params.householdId}/members/${params.uid}`,
+    );
+  }
+}
+
+// ============================================================================
+// CLOUD SYNC VOICE & VIDEO CALL SIGNALING (Firestore + WebRTC)
+// ============================================================================
+
+export async function refreshCloudCalls(
+  householdId: string,
+  currentUid: string,
+): Promise<Record<string, ActiveCallInfo>> {
+  const result: Record<string, ActiveCallInfo> = {};
+  const [sharedSnap, dmSnap] = await Promise.all([
+    getDocs(
+      query(
+        collection(db, 'households', householdId, 'calls'),
+        where('channelType', 'in', ['group', 'room']),
+      ),
+    ),
+    getDocs(
+      query(
+        collection(db, 'households', householdId, 'calls'),
+        where('allowedMemberIds', 'array-contains', currentUid),
+      ),
+    ),
+  ]);
+
+  for (const d of sharedSnap.docs) {
+    const parsed = docToCallSession(d.data());
+    if (parsed && parsed.channelType !== 'dm') {
+      result[parsed.channelId] = parsed;
+    }
+  }
+  for (const d of dmSnap.docs) {
+    const parsed = docToCallSession(d.data());
+    if (parsed && parsed.allowedMemberIds?.includes(currentUid)) {
+      result[parsed.channelId] = parsed;
+    }
+  }
+  return result;
+}
+
+export async function startOrJoinCloudCall(params: {
+  householdId: string;
+  channel: Channel;
+  member: Member;
+  mode: CallMediaMode;
+  muted: boolean;
+  cameraOff: boolean;
+}): Promise<ActiveCallInfo> {
+  const callRef = doc(db, 'households', params.householdId, 'calls', params.channel.id);
+  const snap = await getDoc(callRef);
+  const now = Date.now();
+  const existing = snap.exists() ? docToCallSession(snap.data()) : null;
+
+  const allowedMemberIds =
+    params.channel.type === 'dm' ? [...params.channel.participantIds].slice(0, 2) : [];
+
+  const participantEntry: CallParticipant = {
+    memberId: params.member.id,
+    memberName: params.member.name.slice(0, 32),
+    memberTone: safeTone(params.member.tone),
+    joinedAt: now,
+    muted: params.muted,
+    cameraOff: params.cameraOff,
+    screenSharing: false,
+  };
+
+  const otherLiveParticipants = existing
+    ? existing.participants.filter((p) => p.memberId !== params.member.id)
+    : [];
+
+  let nextCall: ActiveCallInfo;
+  const shouldStartFresh = !existing || otherLiveParticipants.length === 0;
+
+  if (shouldStartFresh) {
+    nextCall = {
+      channelId: params.channel.id,
+      channelName: params.channel.name.slice(0, 48),
+      channelType: params.channel.type,
+      mode: params.mode,
+      startedById: params.member.id,
+      startedByName: params.member.name.slice(0, 32),
+      startedAt: now,
+      lastHeartbeatAt: now,
+      allowedMemberIds,
+      participants: [participantEntry],
+    };
+  } else {
+    if (otherLiveParticipants.length >= MAX_CALL_PARTICIPANTS) {
+      throw new Error(`Calls support up to ${MAX_CALL_PARTICIPANTS} family members at once.`);
+    }
+    const existingSelf = existing.participants.find((p) => p.memberId === params.member.id);
+    nextCall = {
+      ...existing,
+      mode: params.mode === 'video' ? 'video' : existing.mode,
+      lastHeartbeatAt: now,
+      allowedMemberIds:
+        existing.allowedMemberIds && existing.allowedMemberIds.length > 0
+          ? existing.allowedMemberIds
+          : allowedMemberIds,
+      participants: [
+        ...otherLiveParticipants,
+        {
+          ...participantEntry,
+          joinedAt: existingSelf?.joinedAt ?? now,
+        },
+      ],
+    };
+  }
+
+  if (snap.exists() && !shouldStartFresh) {
+    await updateDoc(callRef, {
+      mode: nextCall.mode,
+      participants: nextCall.participants,
+      lastHeartbeatAt: now,
+      updatedAt: serverTimestamp(),
+    });
+  } else {
+    if (snap.exists()) {
+      await deleteDoc(callRef).catch(() => {});
+    }
+    await setDoc(callRef, {
+      id: params.channel.id,
+      householdId: params.householdId,
+      channelId: params.channel.id,
+      channelName: nextCall.channelName,
+      channelType: nextCall.channelType,
+      mode: nextCall.mode,
+      startedById: nextCall.startedById,
+      startedByName: nextCall.startedByName,
+      startedAt: nextCall.startedAt,
+      lastHeartbeatAt: now,
+      allowedMemberIds,
+      participants: nextCall.participants,
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  return nextCall;
+}
+
+export async function heartbeatCloudCall(params: {
+  householdId: string;
+  channelId: string;
+}): Promise<void> {
+  const callRef = doc(db, 'households', params.householdId, 'calls', params.channelId);
+  try {
+    await updateDoc(callRef, {
+      lastHeartbeatAt: Date.now(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Call doc may have already ended
+  }
+}
+
+export async function updateCloudCallMedia(params: {
+  householdId: string;
+  channelId: string;
+  memberId: string;
+  muted?: boolean;
+  cameraOff?: boolean;
+  screenSharing?: boolean;
+}): Promise<void> {
+  const callRef = doc(db, 'households', params.householdId, 'calls', params.channelId);
+  const snap = await getDoc(callRef);
+  if (!snap.exists()) return;
+  const existing = docToCallSession(snap.data());
+  if (!existing) return;
+
+  let changed = false;
+  const nextParticipants = existing.participants.map((p) => {
+    if (p.memberId !== params.memberId) return p;
+    changed = true;
+    return {
+      ...p,
+      muted: params.muted !== undefined ? params.muted : p.muted,
+      cameraOff: params.cameraOff !== undefined ? params.cameraOff : p.cameraOff,
+      screenSharing:
+        params.screenSharing !== undefined ? params.screenSharing : p.screenSharing,
+    };
+  });
+  if (!changed) return;
+
+  const upgradedMode: CallMediaMode =
+    nextParticipants.some((p) => !p.cameraOff || p.screenSharing) ? 'video' : existing.mode;
+
+  await updateDoc(callRef, {
+    mode: upgradedMode,
+    participants: nextParticipants,
+    lastHeartbeatAt: Date.now(),
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export async function leaveCloudCall(params: {
+  householdId: string;
+  channelId: string;
+  memberId: string;
+}): Promise<void> {
+  const callRef = doc(db, 'households', params.householdId, 'calls', params.channelId);
+  try {
+    const snap = await getDoc(callRef);
+    if (!snap.exists()) return;
+    const existing = docToCallSession(snap.data());
+    if (!existing) {
+      await deleteDoc(callRef);
+      return;
+    }
+    const remaining = existing.participants.filter((p) => p.memberId !== params.memberId);
+    if (remaining.length === 0) {
+      // Clean up any lingering signaling docs when call ends
+      try {
+        const sigSnap = await getDocs(
+          query(
+            collection(db, 'households', params.householdId, 'calls', params.channelId, 'signals'),
+            where('toMemberId', '==', params.memberId),
+          ),
+        );
+        if (!sigSnap.empty) {
+          const batch = writeBatch(db);
+          for (const d of sigSnap.docs) batch.delete(d.ref);
+          await batch.commit();
+        }
+      } catch {
+        // Ignore non-fatal signal cleanup errors
+      }
+      await deleteDoc(callRef);
+    } else {
+      await updateDoc(callRef, {
+        participants: remaining,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch {
+    // Non-fatal call leave failure
+  }
+}
+
+export async function declineCloudCall(params: {
+  householdId: string;
+  channel: Channel;
+}): Promise<void> {
+  if (params.channel.type !== 'dm') return;
+  const callRef = doc(db, 'households', params.householdId, 'calls', params.channel.id);
+  try {
+    const snap = await getDoc(callRef);
+    if (!snap.exists()) return;
+    const existing = docToCallSession(snap.data());
+    if (existing && existing.participants.length <= 1) {
+      await deleteDoc(callRef);
+    }
+  } catch {
+    // Ignore non-fatal decline failure
+  }
+}
+
+export async function sendCloudCallSignal(params: {
+  householdId: string;
+  channelId: string;
+  fromMemberId: string;
+  toMemberId: string;
+  kind: CallSignalKind;
+  data: unknown;
+}): Promise<void> {
+  const sigId = randomId('sig');
+  const payloadJson = JSON.stringify(params.data).slice(0, 31000);
+  await setDoc(
+    doc(db, 'households', params.householdId, 'calls', params.channelId, 'signals', sigId),
+    {
+      id: sigId,
+      householdId: params.householdId,
+      channelId: params.channelId,
+      fromMemberId: params.fromMemberId,
+      toMemberId: params.toMemberId,
+      kind: params.kind,
+      payloadJson,
+      createdAt: serverTimestamp(),
+    },
+  );
+}
+
+export function subscribeCloudCallSignals(
+  householdId: string,
+  channelId: string,
+  currentUid: string,
+  onSignal: (signal: CallSignalPayload) => void,
+): () => void {
+  const processed = new Set<string>();
+  const q = query(
+    collection(db, 'households', householdId, 'calls', channelId, 'signals'),
+    where('toMemberId', '==', currentUid),
+  );
+
+  return onSnapshot(
+    q,
+    (snap) => {
+      const freshDocs = snap.docChanges()
+        .filter((change) => change.type === 'added' && !processed.has(change.doc.id))
+        .map((change) => {
+          const d = change.doc;
+          const raw = d.data();
+          return {
+            docRef: d.ref,
+            id: d.id,
+            raw,
+            createdAt: toEpochMs(raw.createdAt, Date.now()),
+          };
+        })
+        .sort((a, b) => a.createdAt - b.createdAt);
+
+      for (const item of freshDocs) {
+        processed.add(item.id);
+        try {
+          const parsedData = JSON.parse(String(item.raw.payloadJson || '{}'));
+          onSignal({
+            id: item.id,
+            channelId,
+            fromMemberId: String(item.raw.fromMemberId || ''),
+            toMemberId: String(item.raw.toMemberId || ''),
+            kind: item.raw.kind as CallSignalKind,
+            data: parsedData,
+            createdAt: item.createdAt,
+          });
+        } catch {
+          // Ignore malformed signal payload
+        }
+        // Delete consumed signal doc so Firestore stays tidy
+        void deleteDoc(item.docRef).catch(() => {});
+      }
+    },
+    (error) => {
+      console.warn('[Howl Cloud] Call signal listener error:', channelId, error);
+    },
+  );
 }

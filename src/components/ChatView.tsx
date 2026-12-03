@@ -3,20 +3,28 @@ import {
   ArrowLeft,
   Camera,
   Check,
+  ChevronDown,
   Download,
   FileText,
   Film,
   Hash,
   Home,
   Info,
+  Loader2,
   Mic,
   Paperclip,
   Pencil,
+  Phone,
+  Pin,
+  Reply,
+  Search,
   Send,
+  SmilePlus,
   Square,
   Timer,
   Trash2,
   UploadCloud,
+  Video,
   X,
 } from 'lucide-react';
 import {useTheme} from '../hooks/useTheme';
@@ -31,8 +39,18 @@ import {
 } from '../lib/audio';
 import {downloadAttachmentFile} from '../lib/download';
 import {resolveServerUrl} from '../lib/serverEndpoint';
-import {SELF_DESTRUCT_OPTIONS} from '../shared/types';
-import type {Channel, ChatMessage, Member, SelfDestructSeconds} from '../shared/types';
+import {QUICK_REACTION_EMOJIS, SELF_DESTRUCT_OPTIONS} from '../shared/types';
+import type {
+  ActiveCallInfo,
+  CallMediaMode,
+  Channel,
+  ChatMessage,
+  Member,
+  MessageReplyRef,
+  SearchMessageHit,
+  SelfDestructSeconds,
+  UploadProgressInfo,
+} from '../shared/types';
 import {CameraModal} from './CameraModal';
 import {GalacticGlyphs, getDatapadCopy} from './DatapadChrome';
 import {LightboxModal} from './LightboxModal';
@@ -55,13 +73,34 @@ interface ChatViewProps {
   typingNames: string[];
   isCloudMode?: boolean;
   showInfoPanel: boolean;
+  highlightMessageId?: string | null;
+  onClearHighlight?: () => void;
   onToggleInfoPanel: () => void;
   onBackMobile?: () => void;
-  onSendText: (text: string, ttl: SelfDestructSeconds) => Promise<void>;
-  onUploadFile: (file: File, caption: string, ttl: SelfDestructSeconds) => Promise<void>;
+  onSendText: (
+    text: string,
+    ttl: SelfDestructSeconds,
+    replyTo?: MessageReplyRef | null,
+  ) => Promise<void>;
+  onUploadFile: (
+    file: File,
+    caption: string,
+    ttl: SelfDestructSeconds,
+    replyTo?: MessageReplyRef | null,
+  ) => Promise<void>;
   onEditMessage: (messageId: string, text: string) => Promise<void>;
   onDeleteMessage: (messageId: string) => Promise<void>;
+  onToggleReaction: (messageId: string, emoji: string) => Promise<void>;
+  onUpdatePinnedNote: (text: string | null) => Promise<void>;
+  onSearchMessages: (query: string, scope: 'room' | 'all') => Promise<SearchMessageHit[]>;
+  onJumpToSearchResult: (hit: SearchMessageHit) => void;
   onTypingChange: (isTyping: boolean) => void;
+  uploadProgress?: UploadProgressInfo | null;
+  activeCall?: ActiveCallInfo | null;
+  isInThisCall?: boolean;
+  onStartCall?: (mode: CallMediaMode) => void;
+  onOpenActiveCall?: () => void;
+  onResolveCloudAttachment?: (attachmentId: string) => Promise<string | null>;
 }
 
 export const ChatView: React.FC<ChatViewProps> = ({
@@ -73,17 +112,31 @@ export const ChatView: React.FC<ChatViewProps> = ({
   typingNames,
   isCloudMode = true,
   showInfoPanel,
+  highlightMessageId = null,
+  onClearHighlight,
   onToggleInfoPanel,
   onBackMobile,
   onSendText,
   onUploadFile,
   onEditMessage,
   onDeleteMessage,
+  onToggleReaction,
+  onUpdatePinnedNote,
+  onSearchMessages,
+  onJumpToSearchResult,
   onTypingChange,
+  uploadProgress = null,
+  activeCall = null,
+  isInThisCall = false,
+  onStartCall,
+  onOpenActiveCall,
+  onResolveCloudAttachment,
 }) => {
   const {preset, playCue} = useTheme();
   const copy = getDatapadCopy(preset);
   const maxVoiceSeconds = isCloudMode ? 120 : 300;
+  const maxFileBytes = isCloudMode ? 15 * 1024 * 1024 : 500 * 1024 * 1024;
+  const maxFileLabel = isCloudMode ? '15 MB' : '500 MB';
   const [text, setText] = useState('');
   const [ttl, setTtl] = useState<SelfDestructSeconds>(channel.defaultTtlSeconds);
   const [showTimerMenu, setShowTimerMenu] = useState(false);
@@ -102,6 +155,22 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [selectedMessageId, setSelectedMessageId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [editingMessage, setEditingMessage] = useState<ChatMessage | null>(null);
+  const [replyingTo, setReplyingTo] = useState<MessageReplyRef | null>(null);
+  const [pulsingMessageId, setPulsingMessageId] = useState<string | null>(null);
+
+  // Search bar state
+  const [showSearch, setShowSearch] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchScope, setSearchScope] = useState<'room' | 'all'>('room');
+  const [searchResults, setSearchResults] = useState<SearchMessageHit[]>([]);
+  const [searching, setSearching] = useState(false);
+
+  // Pinned note banner state
+  const [pinnedExpanded, setPinnedExpanded] = useState(false);
+  const [editingPinned, setEditingPinned] = useState(false);
+  const [pinnedDraft, setPinnedDraft] = useState('');
+  const [savingPinned, setSavingPinned] = useState(false);
+
   const [imeOpen, setImeOpen] = useState(false);
   const [nowTick, setNowTick] = useState(() => Date.now());
 
@@ -213,16 +282,70 @@ export const ChatView: React.FC<ChatViewProps> = ({
     };
   }, [releaseMicHardware]);
 
+  const jumpToMessageInRoom = useCallback((messageId: string) => {
+    const el = document.getElementById(`msg-bubble-${messageId}`);
+    if (!el) return;
+    el.scrollIntoView({behavior: 'smooth', block: 'center'});
+    setPulsingMessageId(messageId);
+    window.setTimeout(() => {
+      setPulsingMessageId((curr) => (curr === messageId ? null : curr));
+    }, 2200);
+  }, []);
+
   useEffect(() => {
     setTtl(channel.defaultTtlSeconds);
     setShowTimerMenu(false);
     setConfirmDeleteId(null);
     setSelectedMessageId(null);
     setEditingMessage(null);
+    setReplyingTo(null);
+    setPinnedExpanded(false);
+    setEditingPinned(false);
     setSendError(null);
     discardVoiceRecording();
     isNearBottomRef.current = true;
   }, [channel.id, channel.defaultTtlSeconds, discardVoiceRecording]);
+
+  // Handle cross-room search jump highlight once the destination room loads
+  useEffect(() => {
+    if (!highlightMessageId || loading) return;
+    const found = messages.some((m) => m.id === highlightMessageId);
+    if (!found) return;
+    const timer = window.setTimeout(() => {
+      jumpToMessageInRoom(highlightMessageId);
+      onClearHighlight?.();
+    }, 80);
+    return () => window.clearTimeout(timer);
+  }, [highlightMessageId, loading, messages, jumpToMessageInRoom, onClearHighlight]);
+
+  // Debounced message search
+  useEffect(() => {
+    if (!showSearch) return;
+    const q = searchQuery.trim();
+    if (!q) {
+      setSearchResults([]);
+      setSearching(false);
+      return;
+    }
+    let cancelled = false;
+    setSearching(true);
+    const timer = window.setTimeout(() => {
+      void onSearchMessages(q, searchScope)
+        .then((hits) => {
+          if (!cancelled) setSearchResults(hits);
+        })
+        .catch(() => {
+          if (!cancelled) setSearchResults([]);
+        })
+        .finally(() => {
+          if (!cancelled) setSearching(false);
+        });
+    }, 220);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [showSearch, searchQuery, searchScope, onSearchMessages]);
 
   // Clear editing state if the edited message was deleted or expired
   useEffect(() => {
@@ -239,10 +362,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
     return () => window.clearInterval(id);
   }, [hasExpiring]);
 
-  // Keep stream anchored to latest message when messages arrive or channel changes
+  // Keep stream anchored to latest message when messages arrive or channel changes (skip when jumping to a highlighted hit)
   useEffect(() => {
+    if (highlightMessageId) return;
     scrollToBottom(messages.length > 0 ? 'smooth' : 'auto');
-  }, [messages.length, channel.id, scrollToBottom]);
+  }, [messages.length, channel.id, highlightMessageId, scrollToBottom]);
 
   // Keep chat anchored to latest messages when keyboard resizes the viewport, without fighting upward scrolling
   useEffect(() => {
@@ -339,9 +463,31 @@ export const ChatView: React.FC<ChatViewProps> = ({
     [messages, displayTitle],
   );
 
+  const startReplyingToMessage = (msg: ChatMessage) => {
+    playCue('tap');
+    const preview = msg.text.trim()
+      ? msg.text.trim().replace(/\s+/g, ' ').slice(0, 120)
+      : msg.attachment?.isImage
+        ? `Photo · ${msg.attachment.originalName}`
+        : msg.attachment
+          ? `File · ${msg.attachment.originalName}`
+          : 'Message';
+    setEditingMessage(null);
+    setReplyingTo({
+      id: msg.id,
+      senderName: msg.senderId === currentMember.id ? currentMember.name : msg.senderName,
+      textPreview: preview,
+      hasAttachment: Boolean(msg.attachment),
+    });
+    setSelectedMessageId(null);
+    setConfirmDeleteId(null);
+    window.requestAnimationFrame(() => composerRef.current?.focus());
+  };
+
   const startEditingMessage = (msg: ChatMessage) => {
     playCue('tap');
     discardVoiceRecording();
+    setReplyingTo(null);
     setEditingMessage(msg);
     setText(msg.text);
     setPendingFile(null);
@@ -396,8 +542,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
       setSending(true);
       onTypingChange(false);
       try {
-        await onUploadFile(file, caption, ttl);
+        await onUploadFile(file, caption, ttl, replyingTo);
         clearRecordedVoice();
+        setReplyingTo(null);
         setText('');
         playCue('transmit');
         window.requestAnimationFrame(() => scrollToBottom('smooth'));
@@ -408,7 +555,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         setSending(false);
       }
     },
-    [onUploadFile, ttl, clearRecordedVoice, onTypingChange, playCue, scrollToBottom],
+    [onUploadFile, ttl, replyingTo, clearRecordedVoice, onTypingChange, playCue, scrollToBottom],
   );
 
   const stopVoiceRecording = useCallback((intent: 'preview' | 'send') => {
@@ -604,14 +751,42 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
   const handleDownloadAttachment = async (
     e: React.MouseEvent,
-    att: {id: string; originalName: string; mimeType: string; downloadUrl: string},
+    att: {
+      id: string;
+      originalName: string;
+      mimeType: string;
+      downloadUrl: string;
+      chunkCount?: number;
+    },
   ) => {
     e.stopPropagation();
-    if (!att.downloadUrl || downloadingIds[att.id] === 'saving') return;
+    if (downloadingIds[att.id] === 'saving') return;
+    if (!att.downloadUrl && !(att.chunkCount && onResolveCloudAttachment)) return;
     setSendError(null);
     setDownloadingIds((prev) => ({...prev, [att.id]: 'saving'}));
+
+    let targetUrl = att.downloadUrl;
+    if (!targetUrl && att.chunkCount && onResolveCloudAttachment) {
+      try {
+        const resolved = await onResolveCloudAttachment(att.id);
+        if (!resolved) {
+          throw new Error('Could not reassemble file from Cloud Sync.');
+        }
+        targetUrl = resolved;
+      } catch (err) {
+        playCue('alert');
+        setDownloadingIds((prev) => {
+          const next = {...prev};
+          delete next[att.id];
+          return next;
+        });
+        setSendError(err instanceof Error ? err.message : 'Could not download file.');
+        return;
+      }
+    }
+
     const res = await downloadAttachmentFile({
-      url: att.downloadUrl,
+      url: targetUrl,
       fileName: att.originalName,
       mimeType: att.mimeType,
     });
@@ -683,12 +858,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
     onTypingChange(false);
     try {
       if (pendingFile) {
-        await onUploadFile(pendingFile, trimmed, ttl);
+        await onUploadFile(pendingFile, trimmed, ttl, replyingTo);
         setPendingFile(null);
+        setReplyingTo(null);
         setText('');
         playCue('transmit');
       } else {
-        await onSendText(trimmed, ttl);
+        await onSendText(trimmed, ttl, replyingTo);
+        setReplyingTo(null);
         setText('');
         playCue('transmit');
       }
@@ -702,10 +879,17 @@ export const ChatView: React.FC<ChatViewProps> = ({
   };
 
   const handleComposerKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Escape' && editingMessage) {
-      e.preventDefault();
-      cancelEditing();
-      return;
+    if (e.key === 'Escape') {
+      if (editingMessage) {
+        e.preventDefault();
+        cancelEditing();
+        return;
+      }
+      if (replyingTo) {
+        e.preventDefault();
+        setReplyingTo(null);
+        return;
+      }
     }
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
@@ -716,8 +900,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const handleFilePicked = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (file) {
-      if (file.size > 25 * 1024 * 1024) {
-        setSendError('Files must be 25 MB or smaller for home transfers.');
+      if (file.size > maxFileBytes) {
+        setSendError(
+          isCloudMode
+            ? 'Files must be 15 MB or smaller in Cloud Sync. Switch to Home Server for files up to 500 MB.'
+            : 'Files must be 500 MB or smaller for home transfers.',
+        );
       } else {
         setSendError(null);
         setEditingMessage(null);
@@ -732,8 +920,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
     setIsDragging(false);
     const file = e.dataTransfer.files?.[0];
     if (!file) return;
-    if (file.size > 25 * 1024 * 1024) {
-      setSendError('Files must be 25 MB or smaller for home transfers.');
+    if (file.size > maxFileBytes) {
+      setSendError(
+        isCloudMode
+          ? 'Files must be 15 MB or smaller in Cloud Sync. Switch to Home Server for files up to 500 MB.'
+          : 'Files must be 500 MB or smaller for home transfers.',
+      );
       return;
     }
     setSendError(null);
@@ -748,8 +940,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
   };
 
-  const handleBubblePointerDown = (msg: ChatMessage, isMine: boolean) => {
-    if (!isMine) return;
+  const handleBubblePointerDown = (msg: ChatMessage) => {
     clearLongPress();
     longPressTriggeredRef.current = false;
     longPressTimerRef.current = window.setTimeout(() => {
@@ -760,9 +951,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }, 420);
   };
 
-  const handleBubbleClick = (e: React.MouseEvent, msg: ChatMessage, isMine: boolean) => {
-    if (!isMine) return;
-    // Ignore clicks on nested interactive elements (images/download links)
+  const handleBubbleClick = (e: React.MouseEvent, msg: ChatMessage) => {
+    // Ignore clicks on nested interactive elements (images/download links/quote jumps)
     const target = e.target as HTMLElement | null;
     if (target?.closest('a, button')) return;
     if (longPressTriggeredRef.current) {
@@ -772,6 +962,31 @@ export const ChatView: React.FC<ChatViewProps> = ({
     playCue('tap');
     setSelectedMessageId((prev) => (prev === msg.id ? null : msg.id));
     setConfirmDeleteId(null);
+  };
+
+  const handleReactClick = async (messageId: string, emoji: string) => {
+    playCue('tap');
+    setSelectedMessageId(null);
+    try {
+      await onToggleReaction(messageId, emoji);
+    } catch (err) {
+      setSendError(err instanceof Error ? err.message : 'Could not update reaction.');
+    }
+  };
+
+  const handleSavePinnedBanner = async (nextText: string | null) => {
+    setSavingPinned(true);
+    try {
+      await onUpdatePinnedNote(nextText);
+      playCue('tap');
+      setEditingPinned(false);
+      if (!nextText) setPinnedExpanded(false);
+    } catch (err) {
+      playCue('alert');
+      setSendError(err instanceof Error ? err.message : 'Could not update pinned note.');
+    } finally {
+      setSavingPinned(false);
+    }
   };
 
   const currentTimerOption =
@@ -805,7 +1020,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
             Drop photo or file to share in {displayTitle}
           </p>
           <p className="mt-1 text-sm text-muted">
-            Up to 25 MB · stays strictly inside your home network
+            Up to {maxFileLabel} ·{' '}
+            {isCloudMode
+              ? 'synced privately to your household'
+              : 'stays strictly inside your home network'}
           </p>
         </div>
       )}
@@ -880,23 +1098,340 @@ export const ChatView: React.FC<ChatViewProps> = ({
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => {
-            playCue('tap');
-            onToggleInfoPanel();
-          }}
-          aria-label={showInfoPanel ? 'Hide room details' : 'Show room details'}
-          className={`min-h-[44px] min-w-[44px] px-3 theme-control flex items-center justify-center gap-1.5 text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
-            showInfoPanel
-              ? 'bg-accent-soft text-accent-ink'
-              : 'text-muted hover:bg-subtle hover:text-ink'
-          }`}
-        >
-          <Info className="w-4 h-4" />
-          <span className="hidden sm:inline">{copy.details}</span>
-        </button>
+        <div className="flex items-center gap-1 shrink-0">
+          {onStartCall && (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  playCue('tap');
+                  if (isInThisCall && onOpenActiveCall) {
+                    onOpenActiveCall();
+                  } else {
+                    onStartCall('audio');
+                  }
+                }}
+                aria-label="Start voice call"
+                title="Voice call"
+                className={`min-h-[44px] min-w-[44px] theme-control flex items-center justify-center transition-colors shrink-0 ${
+                  activeCall
+                    ? 'bg-accent-soft text-accent-ink'
+                    : 'text-muted hover:bg-subtle hover:text-accent-ink'
+                }`}
+              >
+                <Phone className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  playCue('tap');
+                  if (isInThisCall && onOpenActiveCall) {
+                    onOpenActiveCall();
+                  } else {
+                    onStartCall('video');
+                  }
+                }}
+                aria-label="Start video call"
+                title="Video call"
+                className={`min-h-[44px] min-w-[44px] theme-control flex items-center justify-center transition-colors shrink-0 ${
+                  activeCall
+                    ? 'bg-accent-soft text-accent-ink'
+                    : 'text-muted hover:bg-subtle hover:text-accent-ink'
+                }`}
+              >
+                <Video className="w-4 h-4" />
+              </button>
+            </>
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              playCue('tap');
+              setShowSearch((prev) => {
+                const next = !prev;
+                if (!next) {
+                  setSearchQuery('');
+                  setSearchResults([]);
+                }
+                return next;
+              });
+            }}
+            aria-label={showSearch ? 'Close search' : 'Search messages'}
+            title="Search messages"
+            className={`min-h-[44px] min-w-[44px] theme-control flex items-center justify-center transition-colors shrink-0 ${
+              showSearch
+                ? 'bg-accent-soft text-accent-ink'
+                : 'text-muted hover:bg-subtle hover:text-ink'
+            }`}
+          >
+            <Search className="w-4 h-4" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              playCue('tap');
+              onToggleInfoPanel();
+            }}
+            aria-label={showInfoPanel ? 'Hide room details' : 'Show room details'}
+            className={`min-h-[44px] min-w-[44px] px-3 theme-control flex items-center justify-center gap-1.5 text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
+              showInfoPanel
+                ? 'bg-accent-soft text-accent-ink'
+                : 'text-muted hover:bg-subtle hover:text-ink'
+            }`}
+          >
+            <Info className="w-4 h-4" />
+            <span className="hidden sm:inline">{copy.details}</span>
+          </button>
+        </div>
       </header>
+
+      {/* Active Call Strip in Current Channel */}
+      {activeCall && activeCall.participants.length > 0 && onStartCall && (
+        <div className="shrink-0 bg-accent-soft border-b border-accent/30 px-3 sm:px-5 py-2 flex items-center justify-between gap-2 z-20">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="w-2.5 h-2.5 rounded-full bg-accent animate-pulse shrink-0" />
+            <p className="text-xs sm:text-sm font-semibold text-accent-ink truncate">
+              {isInThisCall
+                ? `In call · ${activeCall.participants.length} joined`
+                : `${activeCall.mode === 'video' ? 'Video' : 'Voice'} call in progress · ${activeCall.participants.length} joined`}
+            </p>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {isInThisCall && onOpenActiveCall ? (
+              <button
+                type="button"
+                onClick={() => {
+                  playCue('tap');
+                  onOpenActiveCall();
+                }}
+                className="min-h-[36px] px-3 theme-control bg-accent text-on-accent text-xs font-semibold hover:bg-accent-hover transition-colors"
+              >
+                Return to Call
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    playCue('tap');
+                    onStartCall('audio');
+                  }}
+                  className="min-h-[36px] px-3 theme-control bg-surface border border-edge text-ink text-xs font-semibold hover:bg-subtle inline-flex items-center gap-1.5 transition-colors"
+                >
+                  <Phone className="w-3.5 h-3.5 text-accent-ink" />
+                  <span>Join Voice</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    playCue('tap');
+                    onStartCall('video');
+                  }}
+                  className="min-h-[36px] px-3 theme-control bg-accent text-on-accent text-xs font-semibold hover:bg-accent-hover inline-flex items-center gap-1.5 transition-colors"
+                >
+                  <Video className="w-3.5 h-3.5" />
+                  <span>Join Video</span>
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Collapsible Message Search Bar */}
+      {showSearch && (
+        <div className="shrink-0 bg-surface border-b border-edge px-3 sm:px-5 py-2.5 space-y-2 z-20">
+          <div className="flex items-center gap-2">
+            <div className="relative flex-1 min-w-0">
+              <Search className="w-3.5 h-3.5 text-muted absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                autoFocus
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder={
+                  searchScope === 'room'
+                    ? `Search in ${displayTitle}...`
+                    : 'Search across all rooms...'
+                }
+                className="w-full min-h-[40px] pl-8 pr-8 theme-control bg-canvas border border-edge text-sm text-ink placeholder:text-muted/70 focus:outline-none focus:ring-2 focus:ring-accent/30 focus:border-accent"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setSearchResults([]);
+                  }}
+                  aria-label="Clear search"
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 p-1.5 text-muted hover:text-ink"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center p-0.5 theme-control bg-subtle border border-edge shrink-0">
+              <button
+                type="button"
+                onClick={() => setSearchScope('room')}
+                className={`min-h-[34px] px-2.5 theme-control text-xs font-medium transition-colors ${
+                  searchScope === 'room'
+                    ? 'bg-surface text-ink shadow-xs'
+                    : 'text-muted hover:text-ink'
+                }`}
+              >
+                Room
+              </button>
+              <button
+                type="button"
+                onClick={() => setSearchScope('all')}
+                className={`min-h-[34px] px-2.5 theme-control text-xs font-medium transition-colors ${
+                  searchScope === 'all'
+                    ? 'bg-surface text-ink shadow-xs'
+                    : 'text-muted hover:text-ink'
+                }`}
+              >
+                All
+              </button>
+            </div>
+          </div>
+
+          {searchQuery.trim() && (
+            <div className="max-h-52 overflow-y-auto divide-y divide-edge theme-control bg-canvas border border-edge">
+              {searching ? (
+                <p className="px-3 py-2.5 text-xs text-muted">Searching…</p>
+              ) : searchResults.length === 0 ? (
+                <p className="px-3 py-2.5 text-xs text-muted">
+                  No messages matched &ldquo;{searchQuery.trim()}&rdquo;.
+                </p>
+              ) : (
+                searchResults.map((hit) => (
+                  <button
+                    key={`${hit.channelId}-${hit.messageId}`}
+                    type="button"
+                    onClick={() => {
+                      playCue('tap');
+                      setShowSearch(false);
+                      if (hit.channelId === channel.id) {
+                        jumpToMessageInRoom(hit.messageId);
+                      } else {
+                        onJumpToSearchResult(hit);
+                      }
+                    }}
+                    className="w-full px-3 py-2 text-left hover:bg-subtle transition-colors flex items-start justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold text-ink truncate">
+                        {hit.senderName}
+                        {searchScope === 'all' && (
+                          <span className="font-normal text-muted"> · {hit.channelName}</span>
+                        )}
+                      </p>
+                      <p className="text-xs text-muted truncate mt-0.5">
+                        {hit.text || hit.attachmentName || 'Attachment'}
+                      </p>
+                    </div>
+                    <span className="text-[11px] font-mono-tabular text-muted shrink-0">
+                      {formatTimeShort(hit.createdAt)}
+                    </span>
+                  </button>
+                ))
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Compact Collapsible Pinned Family Note Strip */}
+      {!showSearch && channel.pinnedNote?.text && (
+        <div className="shrink-0 bg-subtle/80 border-b border-edge px-3 sm:px-5 py-2 z-10">
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                playCue('tap');
+                setPinnedExpanded((prev) => !prev);
+                setEditingPinned(false);
+              }}
+              className="flex-1 min-w-0 flex items-center gap-2 text-left"
+            >
+              <Pin className="w-3.5 h-3.5 text-accent-ink shrink-0" />
+              <span className="text-xs text-ink font-medium truncate">
+                {channel.pinnedNote.text}
+              </span>
+              <ChevronDown
+                className={`w-3.5 h-3.5 text-muted shrink-0 transition-transform ${
+                  pinnedExpanded ? 'rotate-180' : ''
+                }`}
+              />
+            </button>
+          </div>
+
+          {pinnedExpanded && (
+            <div className="mt-2 pt-2 border-t border-edge space-y-2">
+              {editingPinned ? (
+                <div className="space-y-2">
+                  <textarea
+                    rows={2}
+                    maxLength={600}
+                    value={pinnedDraft}
+                    onChange={(e) => setPinnedDraft(e.target.value)}
+                    className="w-full px-2.5 py-1.5 theme-control bg-canvas border border-edge text-xs text-ink focus:outline-none focus:ring-2 focus:ring-accent/30 focus:border-accent resize-none"
+                  />
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={savingPinned}
+                      onClick={() => void handleSavePinnedBanner(pinnedDraft.trim() || null)}
+                      className="min-h-[34px] px-3 theme-control bg-accent text-on-accent text-xs font-semibold"
+                    >
+                      {savingPinned ? 'Saving…' : 'Save'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingPinned}
+                      onClick={() => void handleSavePinnedBanner(null)}
+                      className="min-h-[34px] px-3 theme-control bg-warn-soft text-warn-ink text-xs font-medium"
+                    >
+                      Clear
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingPinned}
+                      onClick={() => setEditingPinned(false)}
+                      className="min-h-[34px] px-2.5 theme-control bg-surface border border-edge text-xs text-ink"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <p className="text-xs text-ink whitespace-pre-wrap break-words leading-relaxed">
+                    {channel.pinnedNote.text}
+                  </p>
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-muted">
+                    <span>Pinned by {channel.pinnedNote.updatedBy}</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPinnedDraft(channel.pinnedNote?.text || '');
+                        setEditingPinned(true);
+                      }}
+                      className="text-accent-ink font-medium hover:underline"
+                    >
+                      Edit Note
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Scrollable Message Stream */}
       <div
@@ -975,10 +1510,15 @@ export const ChatView: React.FC<ChatViewProps> = ({
               : -1;
             const isSelected = selectedMessageId === msg.id;
             const isBeingEdited = editingMessage?.id === msg.id;
+            const isPulsing = pulsingMessageId === msg.id;
+            const reactionEntries = Object.entries(msg.reactions || {}).filter(
+              ([, uids]) => Array.isArray(uids) && uids.length > 0,
+            );
 
             return (
               <div
                 key={msg.id}
+                id={`msg-bubble-${msg.id}`}
                 className={`flex flex-col ${isMine ? 'items-end' : 'items-start'}`}
               >
                 {showSender && (
@@ -1011,18 +1551,46 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   )}
 
                   <div
-                    onPointerDown={() => handleBubblePointerDown(msg, isMine)}
+                    onPointerDown={() => handleBubblePointerDown(msg)}
                     onPointerUp={clearLongPress}
                     onPointerCancel={clearLongPress}
                     onPointerMove={clearLongPress}
-                    onClick={(e) => handleBubbleClick(e, msg, isMine)}
-                    title={isMine ? 'Tap or hold to edit or delete' : undefined}
-                    className={`theme-bubble px-3.5 py-2.5 transition-all select-text ${
+                    onClick={(e) => handleBubbleClick(e, msg)}
+                    title="Tap or hold to reply, react, or edit"
+                    className={`theme-bubble px-3.5 py-2.5 transition-all select-text cursor-pointer ${
                       isMine
-                        ? 'bg-bubble-out text-on-bubble-out rounded-br-sm cursor-pointer'
+                        ? 'bg-bubble-out text-on-bubble-out rounded-br-sm'
                         : 'bg-bubble-in text-ink border border-edge rounded-bl-sm'
-                    } ${isBeingEdited ? 'ring-2 ring-accent ring-offset-2 ring-offset-canvas' : ''}`}
+                    } ${
+                      isBeingEdited || isPulsing
+                        ? 'ring-2 ring-accent ring-offset-2 ring-offset-canvas'
+                        : ''
+                    }`}
                   >
+                    {/* Quoted Reply Reference */}
+                    {msg.replyTo && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          playCue('tap');
+                          jumpToMessageInRoom(msg.replyTo!.id);
+                        }}
+                        className={`w-full text-left mb-2 pl-2.5 pr-2 py-1 border-l-2 rounded-r-sm transition-opacity hover:opacity-100 ${
+                          isMine
+                            ? 'border-on-bubble-out/65 bg-black/15 text-on-bubble-out/90'
+                            : 'border-accent bg-subtle/80 text-ink'
+                        }`}
+                      >
+                        <p className="text-[11px] font-semibold truncate">
+                          {msg.replyTo.senderName}
+                        </p>
+                        <p className="text-[11px] opacity-80 truncate">
+                          {msg.replyTo.textPreview || (msg.replyTo.hasAttachment ? 'Attachment' : 'Message')}
+                        </p>
+                      </button>
+                    )}
+
                     {/* Image Attachment */}
                     {msg.attachment?.isImage && (
                       msg.attachment.downloadUrl ? (
@@ -1104,7 +1672,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
                               {downloadingIds[msg.attachment.id] === 'saved' ? ' · Saved' : ''}
                             </p>
                           </div>
-                          {msg.attachment.downloadUrl ? (
+                          {msg.attachment.downloadUrl ||
+                          (msg.attachment.chunkCount && onResolveCloudAttachment) ? (
                             <button
                               type="button"
                               disabled={downloadingIds[msg.attachment.id] === 'saving'}
@@ -1121,7 +1690,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
                                   : 'bg-subtle hover:bg-edge text-ink'
                               }`}
                             >
-                              {downloadingIds[msg.attachment.id] === 'saved' ? (
+                              {downloadingIds[msg.attachment.id] === 'saving' ? (
+                                <Loader2 className="w-4 h-4 animate-spin" />
+                              ) : downloadingIds[msg.attachment.id] === 'saved' ? (
                                 <Check className="w-4 h-4" />
                               ) : (
                                 <Download className="w-4 h-4" />
@@ -1160,9 +1731,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     )}
                   </div>
 
-                  {/* Desktop Hover Quick Actions (also shown when selected on desktop) */}
+                  {/* Desktop Hover Quick Actions */}
                   <div
-                    className={`hidden sm:flex items-center gap-1 shrink-0 transition-opacity ${
+                    className={`hidden sm:flex items-center gap-0.5 shrink-0 transition-opacity ${
                       isSelected || confirmDeleteId === msg.id
                         ? 'opacity-100'
                         : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
@@ -1192,6 +1763,27 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       </>
                     ) : (
                       <>
+                        <button
+                          type="button"
+                          onClick={() => startReplyingToMessage(msg)}
+                          aria-label="Reply to message"
+                          title="Reply"
+                          className="min-h-[36px] min-w-[36px] flex items-center justify-center theme-control text-muted hover:bg-subtle hover:text-accent-ink transition-colors"
+                        >
+                          <Reply className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            playCue('tap');
+                            setSelectedMessageId((prev) => (prev === msg.id ? null : msg.id));
+                          }}
+                          aria-label="Add reaction"
+                          title="React"
+                          className="min-h-[36px] min-w-[36px] flex items-center justify-center theme-control text-muted hover:bg-subtle hover:text-accent-ink transition-colors"
+                        >
+                          <SmilePlus className="w-3.5 h-3.5" />
+                        </button>
                         {isMine && (
                           <button
                             type="button"
@@ -1217,59 +1809,126 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   </div>
                 </div>
 
-                {/* Touch / Phone Inline Action Bar (revealed on tap or long-press of your message) */}
-                {isMine && isSelected && (
-                  <div className="sm:hidden mt-1.5 flex items-center gap-1.5">
-                    {confirmDeleteId === msg.id ? (
-                      <>
+                {/* Active Reaction Counts Row */}
+                {reactionEntries.length > 0 && (
+                  <div
+                    className={`mt-1 flex items-center flex-wrap gap-1 ${
+                      isMine ? 'justify-end' : 'pl-9 justify-start'
+                    }`}
+                  >
+                    {reactionEntries.map(([emoji, uids]) => {
+                      const reactedByMe = uids.includes(currentMember.id);
+                      return (
                         <button
+                          key={emoji}
                           type="button"
-                          onClick={async () => {
-                            await onDeleteMessage(msg.id);
-                            playCue('alert');
-                            setConfirmDeleteId(null);
-                            setSelectedMessageId(null);
-                          }}
-                          className="min-h-[40px] px-3.5 theme-control bg-danger text-white text-xs font-semibold"
+                          onClick={() => void handleReactClick(msg.id, emoji)}
+                          className={`min-h-[28px] px-2 theme-control border text-xs inline-flex items-center gap-1 transition-colors ${
+                            reactedByMe
+                              ? 'bg-accent-soft border-accent/45 text-accent-ink font-semibold'
+                              : 'bg-surface border-edge text-ink hover:bg-subtle'
+                          }`}
                         >
-                          Confirm Delete
+                          <span>{emoji}</span>
+                          <span className="font-mono-tabular text-[11px]">{uids.length}</span>
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteId(null)}
-                          className="min-h-[40px] px-3 theme-control bg-surface border border-edge text-xs font-medium text-ink"
-                        >
-                          Cancel
-                        </button>
-                      </>
-                    ) : (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => startEditingMessage(msg)}
-                          className="min-h-[40px] px-3.5 theme-control bg-surface border border-edge text-xs font-medium text-ink hover:bg-subtle inline-flex items-center gap-1.5"
-                        >
-                          <Pencil className="w-3.5 h-3.5 text-accent-ink" />
-                          <span>Edit</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteId(msg.id)}
-                          className="min-h-[40px] px-3.5 theme-control bg-surface border border-edge text-xs font-medium text-danger-ink hover:bg-warn-soft inline-flex items-center gap-1.5"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                          <span>Delete</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setSelectedMessageId(null)}
-                          aria-label="Close message actions"
-                          className="min-h-[40px] min-w-[40px] theme-control bg-subtle text-muted flex items-center justify-center"
-                        >
-                          <X className="w-4 h-4" />
-                        </button>
-                      </>
-                    )}
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Inline Quick Reactions & Action Bar (shown when a message is tapped/selected) */}
+                {isSelected && (
+                  <div
+                    className={`mt-1.5 flex flex-col gap-1.5 ${
+                      isMine ? 'items-end' : 'pl-9 items-start'
+                    }`}
+                  >
+                    {/* 6-Emoji Quick Reaction Bar */}
+                    <div className="flex items-center gap-1 p-1 theme-control bg-surface border border-edge shadow-sm">
+                      {QUICK_REACTION_EMOJIS.map((emoji) => {
+                        const reacted = (msg.reactions?.[emoji] || []).includes(currentMember.id);
+                        return (
+                          <button
+                            key={emoji}
+                            type="button"
+                            onClick={() => void handleReactClick(msg.id, emoji)}
+                            aria-label={`React with ${emoji}`}
+                            className={`min-h-[38px] min-w-[38px] theme-control text-base flex items-center justify-center transition-transform active:scale-90 ${
+                              reacted ? 'bg-accent-soft' : 'hover:bg-subtle'
+                            }`}
+                          >
+                            {emoji}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {/* Touch / Mobile Action Buttons */}
+                    <div className="sm:hidden flex items-center flex-wrap gap-1.5">
+                      {confirmDeleteId === msg.id ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await onDeleteMessage(msg.id);
+                              playCue('alert');
+                              setConfirmDeleteId(null);
+                              setSelectedMessageId(null);
+                            }}
+                            className="min-h-[40px] px-3.5 theme-control bg-danger text-white text-xs font-semibold"
+                          >
+                            Confirm Delete
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(null)}
+                            className="min-h-[40px] px-3 theme-control bg-surface border border-edge text-xs font-medium text-ink"
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => startReplyingToMessage(msg)}
+                            className="min-h-[40px] px-3.5 theme-control bg-surface border border-edge text-xs font-medium text-ink hover:bg-subtle inline-flex items-center gap-1.5"
+                          >
+                            <Reply className="w-3.5 h-3.5 text-accent-ink" />
+                            <span>Reply</span>
+                          </button>
+                          {isMine && (
+                            <button
+                              type="button"
+                              onClick={() => startEditingMessage(msg)}
+                              className="min-h-[40px] px-3.5 theme-control bg-surface border border-edge text-xs font-medium text-ink hover:bg-subtle inline-flex items-center gap-1.5"
+                            >
+                              <Pencil className="w-3.5 h-3.5 text-accent-ink" />
+                              <span>Edit</span>
+                            </button>
+                          )}
+                          {(isMine || !isCloudMode) && (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(msg.id)}
+                              className="min-h-[40px] px-3.5 theme-control bg-surface border border-edge text-xs font-medium text-danger-ink hover:bg-warn-soft inline-flex items-center gap-1.5"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>Delete</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setSelectedMessageId(null)}
+                            aria-label="Close message actions"
+                            className="min-h-[40px] min-w-[40px] theme-control bg-subtle text-muted flex items-center justify-center"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        </>
+                      )}
+                    </div>
                   </div>
                 )}
               </div>
@@ -1306,6 +1965,28 @@ export const ChatView: React.FC<ChatViewProps> = ({
           </div>
         )}
 
+        {/* Active File Upload Progress Bar */}
+        {uploadProgress && (
+          <div className="mb-2 theme-control bg-subtle border border-edge px-3 py-2 space-y-1.5">
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="font-medium text-ink truncate">
+                {uploadProgress.phase === 'finalizing' ? 'Finalizing' : 'Uploading'}{' '}
+                {uploadProgress.fileName}
+              </span>
+              <span className="font-mono-tabular text-muted shrink-0">
+                {uploadProgress.percent}% · {formatBytes(uploadProgress.loadedBytes)} /{' '}
+                {formatBytes(uploadProgress.totalBytes)}
+              </span>
+            </div>
+            <div className="w-full h-1.5 rounded-full bg-edge overflow-hidden">
+              <div
+                className="h-full bg-accent transition-all duration-150"
+                style={{width: `${Math.max(4, Math.min(100, uploadProgress.percent))}%`}}
+              />
+            </div>
+          </div>
+        )}
+
         {/* Bottom Edit Mode Banner */}
         {editingMessage && (
           <div className="mb-2 flex items-center justify-between gap-2 theme-control bg-accent-soft border border-accent/35 px-3 py-2">
@@ -1324,6 +2005,31 @@ export const ChatView: React.FC<ChatViewProps> = ({
               type="button"
               onClick={cancelEditing}
               aria-label="Cancel editing"
+              className="min-h-[36px] min-w-[36px] theme-control flex items-center justify-center text-muted hover:bg-surface hover:text-ink shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
+        {/* Bottom Quoted Reply Banner */}
+        {replyingTo && !editingMessage && (
+          <div className="mb-2 flex items-center justify-between gap-2 theme-control bg-subtle border-l-2 border-l-accent border border-edge px-3 py-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <Reply className="w-3.5 h-3.5 text-accent-ink shrink-0" />
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-accent-ink leading-tight truncate">
+                  Replying to {replyingTo.senderName}
+                </p>
+                <p className="text-xs text-muted truncate">
+                  {replyingTo.textPreview || (replyingTo.hasAttachment ? 'Attachment' : 'Message')}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setReplyingTo(null)}
+              aria-label="Cancel reply"
               className="min-h-[36px] min-w-[36px] theme-control flex items-center justify-center text-muted hover:bg-surface hover:text-ink shrink-0"
             >
               <X className="w-4 h-4" />
@@ -1607,7 +2313,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
         <CameraModal
           defaultTtl={ttl}
           onClose={() => setShowCamera(false)}
-          onSendPhoto={onUploadFile}
+          onSendPhoto={async (file, caption, photoTtl) => {
+            await onUploadFile(file, caption, photoTtl, replyingTo);
+            setReplyingTo(null);
+          }}
         />
       )}
 

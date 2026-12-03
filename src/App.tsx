@@ -9,6 +9,7 @@ import {
   LogOut,
   MessageCircle,
   Moon,
+  Phone,
   Plus,
   Settings2,
   Shield,
@@ -17,6 +18,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import {CallOverlay} from './components/CallOverlay';
 import {ChatView} from './components/ChatView';
 import {CreateRoomModal} from './components/CreateRoomModal';
 import {
@@ -31,6 +33,7 @@ import {OfflineBanner} from './components/OfflineBanner';
 import {PWAInstallButton} from './components/PWAInstallButton';
 import {RoomInfoPanel} from './components/RoomInfoPanel';
 import {UnlockScreen} from './components/UnlockScreen';
+import {useCallManager} from './hooks/useCallManager';
 import {useTheme} from './hooks/useTheme';
 import {AVATAR_STYLES, api, formatBytes, formatTimeShort, getInitials} from './lib/api';
 import {formatVoicePreviewLabel, isAudioAttachment} from './lib/audio';
@@ -40,15 +43,21 @@ import {
   deleteCloudChannel,
   deleteCloudMessage,
   editCloudMessage,
+  loadCloudAttachmentUrl,
   openCloudDirectMessage,
+  refreshCloudCalls,
+  removeCloudMember,
   restoreCloudSession,
   runCloudCleanup,
   sendCloudMessage,
   setCloudTyping,
   subscribeCloudHousehold,
   subscribeFirebaseAuth,
+  toggleCloudReaction,
   updateCloudChannel,
+  updateCloudPinnedNote,
   updateCloudPresence,
+  updateCloudProfile,
   uploadCloudAttachment,
   type CloudHouseholdSession,
 } from './lib/cloudBackend';
@@ -57,6 +66,7 @@ import {
   setConnectionMode as persistConnectionMode,
   type ConnectionMode,
 } from './lib/connectionMode';
+import {downloadAttachmentFile} from './lib/download';
 import {
   dispatchSystemNotification,
   getNotificationPermissionState,
@@ -70,14 +80,18 @@ import {detectNativeRuntime, getServerBaseUrl, resolveWsUrl} from './lib/serverE
 import type {
   AuthStatusResponse,
   AuthSuccessResponse,
+  AvatarTone,
   Channel,
   ChatMessage,
   GalleryItem,
   Member,
+  MessageReplyRef,
   NetworkInfo,
+  SearchMessageHit,
   SelfDestructSeconds,
   StandaloneInstallersInfo,
   StorageStats,
+  UploadProgressInfo,
   WsServerEvent,
 } from './shared/types';
 
@@ -178,8 +192,17 @@ function isAuthRejectionError(err: unknown): boolean {
   );
 }
 
+function isChannelAccessible(
+  channel: Channel | null | undefined,
+  memberId: string | null,
+): boolean {
+  if (!channel || !memberId) return false;
+  if (channel.type !== 'dm') return true;
+  return channel.participantIds.includes(memberId);
+}
+
 export default function App() {
-  const {preset, mode, toggleMode, playCue} = useTheme();
+  const {preset, resolvedMode, toggleMode, playCue} = useTheme();
   const copy = getDatapadCopy(preset);
 
   const [connectionMode, setConnectionModeState] = useState<ConnectionMode>(() =>
@@ -229,6 +252,7 @@ export default function App() {
 
   const [messagesByChannel, setMessagesByChannel] = useState<Record<string, ChatMessage[]>>({});
   const [loadingMessages, setLoadingMessages] = useState<boolean>(false);
+  const [highlightMessageId, setHighlightMessageId] = useState<string | null>(null);
   const [unreadCounts, setUnreadCounts] = useState<Record<string, number>>({});
   const [typingByChannel, setTypingByChannel] = useState<Record<string, Record<string, string>>>(
     {},
@@ -251,11 +275,13 @@ export default function App() {
   } | null>(null);
 
   const [wsConnected, setWsConnected] = useState<boolean>(false);
+  const [uploadProgress, setUploadProgress] = useState<UploadProgressInfo | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const activeChannelRef = useRef<string>(activeChannelId);
   const activeSectionRef = useRef<ActiveSection>(activeSection);
   const mobileChatOpenRef = useRef<boolean>(mobileChatOpen);
   const currentMemberIdRef = useRef<string | null>(null);
+  const channelsRef = useRef<Channel[]>(channels);
   const cloudSessionRef = useRef<CloudHouseholdSession | null>(initialCloudSession);
   const hasCompletedInitialCloudAuthRef = useRef<boolean>(Boolean(initialCloudSession));
   const playCueRef = useRef(playCue);
@@ -290,6 +316,28 @@ export default function App() {
     notificationPrefsRef.current = notificationPrefs;
   }, [notificationPrefs]);
 
+  useEffect(() => {
+    channelsRef.current = channels;
+    // Prune any unread counts for channels no longer accessible to this member
+    const accessibleIds = new Set(
+      channels
+        .filter((c) => isChannelAccessible(c, currentMember?.id || null))
+        .map((c) => c.id),
+    );
+    setUnreadCounts((prev) => {
+      let changed = false;
+      const next: Record<string, number> = {};
+      for (const [chId, count] of Object.entries(prev)) {
+        if (accessibleIds.has(chId) && count > 0) {
+          next[chId] = count;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [channels, currentMember?.id]);
+
   const showInAppBanner = useCallback(
     (payload: {channelId: string; title: string; body: string}) => {
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
@@ -306,6 +354,17 @@ export default function App() {
     [],
   );
 
+  const sendWsJson = useCallback((payload: Record<string, unknown>): boolean => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    try {
+      ws.send(JSON.stringify(payload));
+      return true;
+    } catch {
+      return false;
+    }
+  }, []);
+
   const openChannelFromNotification = useCallback((channelId: string) => {
     if (!channelId) return;
     setActiveChannelId(channelId);
@@ -320,8 +379,42 @@ export default function App() {
     });
   }, []);
 
+  const callManager = useCallManager({
+    connectionMode,
+    householdId: cloudSession?.householdId || null,
+    currentMember,
+    channels,
+    sendWsJson,
+    onNotice: (message) => {
+      showInAppBanner({
+        channelId: activeChannelRef.current || 'family-hearth',
+        title: 'Howl Call',
+        body: message,
+      });
+    },
+    onOpenChannel: openChannelFromNotification,
+  });
+
+  const setCloudCallsRef = useRef(callManager.setCloudCalls);
+  const handleWsCallEventRef = useRef(callManager.handleWsCallEvent);
+  const handleNativeCallActionRef = useRef(callManager.handleNativeCallAction);
+  useEffect(() => {
+    setCloudCallsRef.current = callManager.setCloudCalls;
+  }, [callManager.setCloudCalls]);
+  useEffect(() => {
+    handleWsCallEventRef.current = callManager.handleWsCallEvent;
+  }, [callManager.handleWsCallEvent]);
+  useEffect(() => {
+    handleNativeCallActionRef.current = callManager.handleNativeCallAction;
+  }, [callManager.handleNativeCallAction]);
+
   const notifyIncomingMessage = useCallback(
     (message: ChatMessage, channel: Channel | null) => {
+      // Strict 1-on-1 DM privacy guard: never notify or increment unread for other members' DMs
+      if (!channel || !isChannelAccessible(channel, currentMemberIdRef.current)) {
+        return;
+      }
+
       const isDesktopViewport = window.innerWidth >= 1024;
       const viewingChannelInUi =
         (activeSectionRef.current === 'chats' || activeSectionRef.current === 'rooms') &&
@@ -384,25 +477,61 @@ export default function App() {
     [openChannelFromNotification, showInAppBanner],
   );
 
-  // Refresh permission status when returning from Android/Browser settings and handle native notification taps
+  // Refresh permission status when returning from Android/Browser settings and handle native notification taps & call actions
   useEffect(() => {
+    const consumeNativeCallAction = () => {
+      const rawAction = window.HowlAndroid?.consumePendingCallAction?.();
+      if (!rawAction) return;
+      try {
+        const parsed = JSON.parse(rawAction) as {
+          action?: string;
+          channelId?: string;
+          mode?: string;
+        };
+        const action =
+          parsed.action === 'answer' || parsed.action === 'decline' || parsed.action === 'open'
+            ? parsed.action
+            : null;
+        if (!action) return;
+
+        // Immediately poll Cloud Sync calls so waking from a cold/background state finds the ringing call right away
+        const session = cloudSessionRef.current;
+        if (session) {
+          void refreshCloudCalls(session.householdId, session.member.id)
+            .then((calls) => setCloudCallsRef.current(calls))
+            .catch(() => {});
+        }
+
+        handleNativeCallActionRef.current({
+          action,
+          channelId: typeof parsed.channelId === 'string' && parsed.channelId ? parsed.channelId : undefined,
+          mode: parsed.mode === 'video' ? 'video' : parsed.mode === 'audio' ? 'audio' : undefined,
+        });
+      } catch {
+        // Ignore malformed native call action payload
+      }
+    };
+
     const syncPermissionAndPending = () => {
       setNotificationPermission(getNotificationPermissionState());
       const pending = window.HowlAndroid?.consumePendingChannel?.();
       if (pending) {
         openChannelFromNotification(pending);
       }
+      consumeNativeCallAction();
     };
 
     syncPermissionAndPending();
     window.addEventListener('focus', syncPermissionAndPending);
     window.addEventListener('howl:pending-channel', syncPermissionAndPending);
+    window.addEventListener('howl:call-action', consumeNativeCallAction);
     document.addEventListener('visibilitychange', syncPermissionAndPending);
     const unsubDesktop = window.howlDesktop?.onNotificationClick?.(openChannelFromNotification);
 
     return () => {
       window.removeEventListener('focus', syncPermissionAndPending);
       window.removeEventListener('howl:pending-channel', syncPermissionAndPending);
+      window.removeEventListener('howl:call-action', consumeNativeCallAction);
       document.removeEventListener('visibilitychange', syncPermissionAndPending);
       unsubDesktop?.();
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
@@ -524,20 +653,34 @@ export default function App() {
     };
   }, [connectionMode]);
 
+  const cloudHouseholdId = cloudSession?.householdId || null;
+  const cloudMemberId = cloudSession?.member.id || null;
+  const firebaseUid = firebaseUser?.uid || null;
+
   useEffect(() => {
-    if (connectionMode !== 'cloud' || !cloudSession) return;
+    if (
+      connectionMode !== 'cloud' ||
+      !cloudHouseholdId ||
+      !cloudMemberId ||
+      !firebaseUid ||
+      firebaseUid !== cloudMemberId
+    ) {
+      return;
+    }
     setWsConnected(true);
     setLoadingMessages(false);
     setLoadingGallery(false);
 
-    const unsub = subscribeCloudHousehold(cloudSession.householdId, cloudSession.member.id, {
+    const unsub = subscribeCloudHousehold(cloudHouseholdId, cloudMemberId, {
       onHouseholdName: (nextName) => {
         setHouseholdName(nextName);
-        writeCachedCloudSession({...cloudSession, householdName: nextName});
+        if (cloudSessionRef.current) {
+          writeCachedCloudSession({...cloudSessionRef.current, householdName: nextName});
+        }
       },
       onMembers: (nextMembers) => {
         setMembers(nextMembers);
-        const me = nextMembers.find((m) => m.id === cloudSession.member.id);
+        const me = nextMembers.find((m) => m.id === cloudMemberId);
         if (me) setCurrentMember(me);
       },
       onChannels: (nextChannels) => {
@@ -552,18 +695,49 @@ export default function App() {
       onGallery: setGalleryItems,
       onStorage: setStorage,
       onTyping: setTypingByChannel,
+      onCalls: (callsByChannel) => setCloudCallsRef.current(callsByChannel),
+      onCallError: (msg) => {
+        showInAppBanner({
+          channelId: activeChannelRef.current || 'family-hearth',
+          title: 'Howl Call Sync',
+          body: msg,
+        });
+      },
       onNewMessage: notifyIncomingMessage,
       onConnectionState: setWsConnected,
+      onRemovedFromHousehold: () => {
+        const latestMember = cloudSessionRef.current?.member;
+        void clearSavedCloudHousehold(
+          cloudMemberId,
+          latestMember?.name || 'Family',
+          latestMember?.tone || 'pine',
+        );
+        cloudSessionRef.current = null;
+        writeCachedCloudSession(null);
+        setCloudSession(null);
+        setCurrentMember(null);
+        setMembers([]);
+        setChannels([]);
+        setMessagesByChannel({});
+        setGalleryItems([]);
+        setWsConnected(false);
+      },
     });
 
-    // Keep user signed in & warm when returning from screen lock or background apps
+    // Keep user signed in, warm, and immediately check for ringing calls on wake/reconnect
+    const syncOnWakeOrReconnect = () => {
+      void updateCloudPresence(cloudHouseholdId, cloudMemberId, true);
+      void refreshCloudCalls(cloudHouseholdId, cloudMemberId)
+        .then((calls) => setCloudCallsRef.current(calls))
+        .catch(() => {});
+    };
     const handleVisibility = () => {
       if (!document.hidden) {
-        void updateCloudPresence(cloudSession.householdId, cloudSession.member.id, true);
+        syncOnWakeOrReconnect();
       }
     };
     const handleOnline = () => {
-      void updateCloudPresence(cloudSession.householdId, cloudSession.member.id, true);
+      syncOnWakeOrReconnect();
     };
     document.addEventListener('visibilitychange', handleVisibility);
     window.addEventListener('online', handleOnline);
@@ -573,7 +747,7 @@ export default function App() {
       window.removeEventListener('online', handleOnline);
       unsub();
     };
-  }, [connectionMode, cloudSession, notifyIncomingMessage]);
+  }, [connectionMode, cloudHouseholdId, cloudMemberId, firebaseUid, notifyIncomingMessage, showInAppBanner]);
 
   // =================== HOME SERVER (LAN) STATUS & SYNC ===================
   const loadAuthStatus = useCallback(async () => {
@@ -610,15 +784,27 @@ export default function App() {
 
   const syncFullState = useCallback(async (authToken: string) => {
     const state = await api.getState(authToken);
+    const visibleChannels = currentMemberIdRef.current
+      ? state.channels.filter((c) => isChannelAccessible(c, currentMemberIdRef.current))
+      : state.channels;
     setHouseholdName(state.householdName);
     setMembers(state.members);
-    setChannels(state.channels);
+    setChannels(visibleChannels);
     setStorage(state.storage);
     setNetwork(state.network);
     setInstallers(state.installers);
     setActiveChannelId((prev) =>
-      state.channels.some((c) => c.id === prev) ? prev : state.channels[0]?.id || 'family-hearth',
+      visibleChannels.some((c) => c.id === prev)
+        ? prev
+        : visibleChannels[0]?.id || 'family-hearth',
     );
+  }, []);
+
+  const clearExpiredHomeSession = useCallback(() => {
+    writeCachedHomeSession(null);
+    setToken(null);
+    setCurrentMember(null);
+    setWsConnected(false);
   }, []);
 
   // Re-sync restored Home Server session after app switch / screen unlock without signing out on offline hiccups
@@ -629,10 +815,7 @@ export default function App() {
       void syncFullState(token).catch((err) => {
         if (!active) return;
         if (isAuthRejectionError(err)) {
-          writeCachedHomeSession(null);
-          setToken(null);
-          setCurrentMember(null);
-          setWsConnected(false);
+          clearExpiredHomeSession();
         }
       });
     };
@@ -647,33 +830,47 @@ export default function App() {
       document.removeEventListener('visibilitychange', handleResume);
       window.removeEventListener('online', refreshHomeState);
     };
-  }, [isCloudMode, token, syncFullState]);
+  }, [isCloudMode, token, syncFullState, clearExpiredHomeSession]);
 
-  const loadChannelMessages = useCallback(async (authToken: string, channelId: string) => {
-    setLoadingMessages(true);
-    try {
-      const {messages} = await api.getMessages(authToken, channelId);
-      setMessagesByChannel((prev) => ({...prev, [channelId]: messages}));
-      setUnreadCounts((prev) => {
-        if (!prev[channelId]) return prev;
-        const next = {...prev};
-        delete next[channelId];
-        return next;
-      });
-    } finally {
-      setLoadingMessages(false);
-    }
-  }, []);
+  const loadChannelMessages = useCallback(
+    async (authToken: string, channelId: string) => {
+      setLoadingMessages(true);
+      try {
+        const {messages} = await api.getMessages(authToken, channelId);
+        setMessagesByChannel((prev) => ({...prev, [channelId]: messages}));
+        setUnreadCounts((prev) => {
+          if (!prev[channelId]) return prev;
+          const next = {...prev};
+          delete next[channelId];
+          return next;
+        });
+      } catch (err) {
+        if (isAuthRejectionError(err)) {
+          clearExpiredHomeSession();
+        }
+      } finally {
+        setLoadingMessages(false);
+      }
+    },
+    [clearExpiredHomeSession],
+  );
 
-  const loadGallery = useCallback(async (authToken: string) => {
-    setLoadingGallery(true);
-    try {
-      const {items} = await api.getGallery(authToken);
-      setGalleryItems(items);
-    } finally {
-      setLoadingGallery(false);
-    }
-  }, []);
+  const loadGallery = useCallback(
+    async (authToken: string) => {
+      setLoadingGallery(true);
+      try {
+        const {items} = await api.getGallery(authToken);
+        setGalleryItems(items);
+      } catch (err) {
+        if (isAuthRejectionError(err)) {
+          clearExpiredHomeSession();
+        }
+      } finally {
+        setLoadingGallery(false);
+      }
+    },
+    [clearExpiredHomeSession],
+  );
 
   useEffect(() => {
     if (isCloudMode || !token || !activeChannelId) return;
@@ -795,7 +992,11 @@ export default function App() {
           if (data.type === 'auth:ok') {
             attempt = 0;
             setWsConnected(true);
-            void syncFullState(token);
+            void syncFullState(token).catch((err) => {
+              if (isAuthRejectionError(err)) {
+                clearExpiredHomeSession();
+              }
+            });
             if (activeChannelRef.current) {
               void loadChannelMessages(token, activeChannelRef.current);
             }
@@ -813,15 +1014,33 @@ export default function App() {
           }
 
           if (data.type === 'auth:error') {
-            writeCachedHomeSession(null);
-            setToken(null);
-            setCurrentMember(null);
-            setWsConnected(false);
+            clearExpiredHomeSession();
             return;
           }
 
           if (data.type === 'presence:update') {
             setMembers(data.members);
+            if (currentMemberIdRef.current) {
+              const self = data.members.find((m) => m.id === currentMemberIdRef.current);
+              if (self) setCurrentMember(self);
+            }
+            return;
+          }
+
+          if (data.type === 'state:restored') {
+            setMessagesByChannel({});
+            setGalleryItems([]);
+            void syncFullState(token)
+              .then(() => {
+                if (activeChannelRef.current) {
+                  void loadChannelMessages(token, activeChannelRef.current);
+                }
+              })
+              .catch((err) => {
+                if (isAuthRejectionError(err)) {
+                  clearExpiredHomeSession();
+                }
+              });
             return;
           }
 
@@ -835,7 +1054,18 @@ export default function App() {
             return;
           }
 
+          if (
+            data.type === 'call:state' ||
+            data.type === 'call:updated' ||
+            data.type === 'call:declined' ||
+            data.type === 'call:signal'
+          ) {
+            handleWsCallEventRef.current(data);
+            return;
+          }
+
           if (data.type === 'channel:created') {
+            if (!isChannelAccessible(data.channel, currentMemberIdRef.current)) return;
             setChannels((prev) =>
               prev.some((c) => c.id === data.channel.id) ? prev : [...prev, data.channel],
             );
@@ -843,6 +1073,7 @@ export default function App() {
           }
 
           if (data.type === 'channel:updated') {
+            if (!isChannelAccessible(data.channel, currentMemberIdRef.current)) return;
             setChannels((prev) =>
               prev.map((c) => (c.id === data.channel.id ? data.channel : c)),
             );
@@ -865,6 +1096,7 @@ export default function App() {
 
           if (data.type === 'message:new') {
             const {message, channel} = data;
+            if (!isChannelAccessible(channel, currentMemberIdRef.current)) return;
             setChannels((prev) => {
               const exists = prev.some((c) => c.id === channel.id);
               const updated = exists
@@ -893,6 +1125,7 @@ export default function App() {
 
           if (data.type === 'message:updated') {
             const {message, channel} = data;
+            if (!isChannelAccessible(channel, currentMemberIdRef.current)) return;
             setMessagesByChannel((prev) => {
               const list = prev[message.channelId];
               if (!list) return prev;
@@ -936,6 +1169,8 @@ export default function App() {
           }
 
           if (data.type === 'typing:update') {
+            const targetCh = channelsRef.current.find((c) => c.id === data.channelId);
+            if (!isChannelAccessible(targetCh, currentMemberIdRef.current)) return;
             setTypingByChannel((prev) => {
               const currentMap = {...(prev[data.channelId] || {})};
               if (data.isTyping) {
@@ -1007,6 +1242,7 @@ export default function App() {
     loadChannelMessages,
     loadGallery,
     notifyIncomingMessage,
+    clearExpiredHomeSession,
   ]);
 
   // =================== SESSION & MODE TRANSITIONS ===================
@@ -1157,7 +1393,11 @@ export default function App() {
     setMobileChatOpen(true);
   };
 
-  const handleSendText = async (text: string, ttl: SelfDestructSeconds) => {
+  const handleSendText = async (
+    text: string,
+    ttl: SelfDestructSeconds,
+    replyTo?: MessageReplyRef | null,
+  ) => {
     if (!activeChannelId) return;
     if (isCloudMode) {
       if (!cloudSession || !currentMember) return;
@@ -1167,12 +1407,19 @@ export default function App() {
         member: currentMember,
         text,
         ttlSeconds: ttl,
+        replyTo: replyTo || null,
       });
       return;
     }
 
     if (!token) return;
-    const {message, channel} = await api.sendMessage(token, activeChannelId, text, ttl);
+    const {message, channel} = await api.sendMessage(
+      token,
+      activeChannelId,
+      text,
+      ttl,
+      replyTo?.id || null,
+    );
     setMessagesByChannel((prev) => {
       const list = prev[activeChannelId] || [];
       if (list.some((m) => m.id === message.id)) return prev;
@@ -1181,29 +1428,52 @@ export default function App() {
     setChannels((prev) => prev.map((c) => (c.id === channel.id ? channel : c)));
   };
 
-  const handleUploadFile = async (file: File, caption: string, ttl: SelfDestructSeconds) => {
+  const handleUploadFile = async (
+    file: File,
+    caption: string,
+    ttl: SelfDestructSeconds,
+    replyTo?: MessageReplyRef | null,
+  ) => {
     if (!activeChannelId) return;
     if (isCloudMode) {
       if (!cloudSession || !currentMember) return;
-      await uploadCloudAttachment({
-        householdId: cloudSession.householdId,
-        channelId: activeChannelId,
-        member: currentMember,
-        file,
-        caption,
-        ttlSeconds: ttl,
-      });
+      try {
+        await uploadCloudAttachment({
+          householdId: cloudSession.householdId,
+          channelId: activeChannelId,
+          member: currentMember,
+          file,
+          caption,
+          ttlSeconds: ttl,
+          replyTo: replyTo || null,
+          onProgress: setUploadProgress,
+        });
+      } finally {
+        setUploadProgress(null);
+      }
       return;
     }
 
     if (!token) return;
-    const {message, channel} = await api.uploadFile(token, activeChannelId, file, caption, ttl);
-    setMessagesByChannel((prev) => {
-      const list = prev[activeChannelId] || [];
-      if (list.some((m) => m.id === message.id)) return prev;
-      return {...prev, [activeChannelId]: [...list, message]};
-    });
-    setChannels((prev) => prev.map((c) => (c.id === channel.id ? channel : c)));
+    try {
+      const {message, channel} = await api.uploadFile(
+        token,
+        activeChannelId,
+        file,
+        caption,
+        ttl,
+        replyTo?.id || null,
+        setUploadProgress,
+      );
+      setMessagesByChannel((prev) => {
+        const list = prev[activeChannelId] || [];
+        if (list.some((m) => m.id === message.id)) return prev;
+        return {...prev, [activeChannelId]: [...list, message]};
+      });
+      setChannels((prev) => prev.map((c) => (c.id === channel.id ? channel : c)));
+    } finally {
+      setUploadProgress(null);
+    }
   };
 
   const handleEditMessage = async (messageId: string, nextText: string) => {
@@ -1258,6 +1528,42 @@ export default function App() {
       return next;
     });
     setGalleryItems((prev) => prev.filter((item) => item.messageId !== messageId));
+  };
+
+  const handleRemoveMember = async (memberId: string) => {
+    if (memberId === currentMember?.id) {
+      throw new Error('You cannot remove yourself from the household.');
+    }
+
+    if (isCloudMode) {
+      if (!cloudSession) return;
+      if (cloudSession.role !== 'owner') {
+        throw new Error('Only the household creator can remove members in Cloud Sync.');
+      }
+      await removeCloudMember({
+        householdId: cloudSession.householdId,
+        targetMemberId: memberId,
+      });
+      return;
+    }
+
+    if (!token) return;
+    const result = await api.removeMember(token, memberId);
+    setMembers(result.members);
+    if (result.removedChannelIds.length > 0) {
+      const removedSet = new Set(result.removedChannelIds);
+      setChannels((prev) => prev.filter((ch) => !removedSet.has(ch.id)));
+      setMessagesByChannel((prev) => {
+        const next = {...prev};
+        for (const chId of result.removedChannelIds) {
+          delete next[chId];
+        }
+        return next;
+      });
+      if (activeChannelId && removedSet.has(activeChannelId)) {
+        setActiveChannelId('family-hearth');
+      }
+    }
   };
 
   const handleTypingChange = (isTyping: boolean) => {
@@ -1333,6 +1639,214 @@ export default function App() {
     setActiveChannelId('family-hearth');
     setShowInfoPanel(false);
     if (closeMobile) setMobileChatOpen(false);
+  };
+
+  const handleToggleReaction = async (messageId: string, emoji: string) => {
+    if (isCloudMode) {
+      if (!cloudSession || !currentMember) return;
+      const target = Object.values(messagesByChannel)
+        .flat()
+        .find((m) => m.id === messageId);
+      if (!target) return;
+      await toggleCloudReaction({
+        householdId: cloudSession.householdId,
+        message: target,
+        memberId: currentMember.id,
+        emoji,
+      });
+      return;
+    }
+    if (!token) return;
+    const {message, channel} = await api.toggleReaction(token, messageId, emoji);
+    setMessagesByChannel((prev) => {
+      const list = prev[message.channelId];
+      if (!list) return prev;
+      return {
+        ...prev,
+        [message.channelId]: list.map((m) => (m.id === message.id ? message : m)),
+      };
+    });
+    setChannels((prev) => prev.map((c) => (c.id === channel.id ? channel : c)));
+  };
+
+  const handleUpdatePinnedNote = async (channelId: string, text: string | null) => {
+    if (isCloudMode) {
+      if (!cloudSession || !currentMember) return;
+      await updateCloudPinnedNote({
+        householdId: cloudSession.householdId,
+        channelId,
+        memberName: currentMember.name,
+        text,
+      });
+      return;
+    }
+    if (!token) return;
+    const {channel} = await api.updateChannel(token, channelId, {pinnedNoteText: text});
+    setChannels((prev) => prev.map((c) => (c.id === channel.id ? channel : c)));
+  };
+
+  const handleSearchMessages = async (
+    queryText: string,
+    scope: 'room' | 'all',
+  ): Promise<SearchMessageHit[]> => {
+    const clean = queryText.trim();
+    if (!clean) return [];
+
+    if (isCloudMode) {
+      const needle = clean.toLowerCase();
+      const channelNameById = new Map(channels.map((c) => [c.id, c.name]));
+      const entries =
+        scope === 'room' && activeChannelId
+          ? [[activeChannelId, messagesByChannel[activeChannelId] || []] as const]
+          : Object.entries(messagesByChannel);
+      const hits: SearchMessageHit[] = [];
+      for (const [chId, list] of entries) {
+        const chName = channelNameById.get(chId) || 'Chat';
+        for (const msg of list) {
+          const hay = `${msg.text || ''} ${msg.attachment?.originalName || ''} ${msg.senderName}`.toLowerCase();
+          if (hay.includes(needle)) {
+            hits.push({
+              messageId: msg.id,
+              channelId: chId,
+              channelName: chName,
+              senderName: msg.senderName,
+              text: msg.text,
+              attachmentName: msg.attachment?.originalName || null,
+              createdAt: msg.createdAt,
+            });
+          }
+        }
+      }
+      hits.sort((a, b) => b.createdAt - a.createdAt);
+      return hits.slice(0, 60);
+    }
+
+    if (!token) return [];
+    const {results} = await api.searchMessages(
+      token,
+      clean,
+      scope === 'room' ? activeChannelId : null,
+    );
+    return results;
+  };
+
+  const handleJumpToSearchResult = (hit: SearchMessageHit) => {
+    setActiveChannelId(hit.channelId);
+    setActiveSection('chats');
+    setMobileChatOpen(true);
+    setHighlightMessageId(hit.messageId);
+    if (!isCloudMode && token) {
+      const existing = messagesByChannel[hit.channelId] || [];
+      if (!existing.some((m) => m.id === hit.messageId)) {
+        void loadChannelMessages(token, hit.channelId);
+      }
+    }
+  };
+
+  const handleUpdateProfile = async (payload: {name: string; tone: AvatarTone}) => {
+    if (!currentMember) return;
+    const cleanName = payload.name.trim().slice(0, 32);
+    if (!cleanName) {
+      throw new Error('Display name must be between 1 and 32 characters.');
+    }
+
+    if (isCloudMode) {
+      if (!cloudSession) return;
+      await updateCloudProfile({
+        householdId: cloudSession.householdId,
+        uid: currentMember.id,
+        name: cleanName,
+        tone: payload.tone,
+      });
+      const updatedMember: Member = {...currentMember, name: cleanName, tone: payload.tone};
+      const updatedSession: CloudHouseholdSession = {...cloudSession, member: updatedMember};
+      cloudSessionRef.current = updatedSession;
+      writeCachedCloudSession(updatedSession);
+      setCurrentMember(updatedMember);
+      return;
+    }
+
+    if (!token) return;
+    const res = await api.updateProfile(token, {name: cleanName, tone: payload.tone});
+    setCurrentMember(res.member);
+    setMembers(res.members);
+    setChannels(res.channels);
+    writeCachedHomeSession({
+      token,
+      householdName,
+      member: res.member,
+      serverBaseUrl: getServerBaseUrl(),
+    });
+  };
+
+  const handleChangePasscode = async (payload: {
+    currentPasscode: string;
+    newPasscode: string;
+    householdName?: string;
+  }): Promise<{signedOutCount: number; householdName: string}> => {
+    if (isCloudMode || !token || !currentMember) {
+      throw new Error('Passcode changes are only available on the Home Server.');
+    }
+    const res = await api.changePasscode(token, payload);
+    setToken(res.token);
+    setHouseholdName(res.householdName);
+    writeCachedHomeSession({
+      token: res.token,
+      householdName: res.householdName,
+      member: currentMember,
+      serverBaseUrl: getServerBaseUrl(),
+    });
+    return {
+      signedOutCount: res.signedOutCount,
+      householdName: res.householdName,
+    };
+  };
+
+  const handleDownloadVaultBackup = async () => {
+    if (isCloudMode || !token) {
+      throw new Error('Vault backup is only available on the Home Server.');
+    }
+    const {downloadPath} = await api.getVaultBackupTicket(token);
+    const stamp = new Date().toISOString().slice(0, 10);
+    const result = await downloadAttachmentFile({
+      url: downloadPath,
+      fileName: `Howl-Vault-Backup-${stamp}.zip`,
+      mimeType: 'application/zip',
+    });
+    if (!result.ok) {
+      throw new Error(result.message || 'Could not download vault backup.');
+    }
+  };
+
+  const handleRestoreVaultBackup = async (
+    file: File,
+  ): Promise<{householdName: string; messageCount: number; fileCount: number}> => {
+    if (isCloudMode || !token) {
+      throw new Error('Vault restore is only available on the Home Server.');
+    }
+    const res = await api.restoreVaultBackup(token, file);
+    const nextMember = res.member || currentMember;
+    if (nextMember) {
+      setCurrentMember(nextMember);
+      writeCachedHomeSession({
+        token: res.token,
+        householdName: res.householdName,
+        member: nextMember,
+        serverBaseUrl: getServerBaseUrl(),
+      });
+    }
+    setToken(res.token);
+    setHouseholdName(res.householdName);
+    setMessagesByChannel({});
+    setGalleryItems([]);
+    await syncFullState(res.token);
+    const targetChannel = activeChannelRef.current || 'family-hearth';
+    await loadChannelMessages(res.token, targetChannel);
+    return {
+      householdName: res.householdName,
+      messageCount: res.messageCount,
+      fileCount: res.fileCount,
+    };
   };
 
   // =================== DERIVED MEMOS ===================
@@ -1438,6 +1952,12 @@ export default function App() {
               {ch.lastMessagePreview}
             </p>
             <div className="flex items-center gap-1.5 shrink-0">
+              {callManager.activeCallsByChannel[ch.id] && (
+                <Phone
+                  className="w-3.5 h-3.5 text-accent-ink animate-pulse"
+                  aria-label="Call in progress"
+                />
+              )}
               {ch.defaultTtlSeconds > 0 && (
                 <Timer className="w-3.5 h-3.5 text-warn-ink" aria-label="Auto-delete active" />
               )}
@@ -1500,6 +2020,38 @@ export default function App() {
         connectionMode={connectionMode}
       />
 
+      <CallOverlay
+        currentMember={currentMember}
+        members={members}
+        channels={channels}
+        currentCall={callManager.currentCall}
+        incomingCall={callManager.incomingCall}
+        isIncomingModalHidden={callManager.isIncomingModalHidden}
+        isMinimized={callManager.isMinimized}
+        callStartedAt={callManager.callStartedAt}
+        localStream={callManager.localStream}
+        remoteStreams={callManager.remoteStreams}
+        muted={callManager.muted}
+        cameraOff={callManager.cameraOff}
+        facingMode={callManager.facingMode}
+        isScreenSharing={callManager.isScreenSharing}
+        canScreenShare={callManager.canScreenShare}
+        connectionState={callManager.connectionState}
+        callError={callManager.callError}
+        onClearError={callManager.clearCallError}
+        onSetMinimized={callManager.setIsMinimized}
+        onHideIncomingModal={callManager.hideIncomingModal}
+        onShowIncomingModal={callManager.showIncomingModal}
+        onAcceptIncoming={(mode) => void callManager.acceptIncomingCall(mode)}
+        onDeclineIncoming={() => void callManager.declineIncomingCall()}
+        onReconnectCall={callManager.reconnectCall}
+        onToggleMute={callManager.toggleMute}
+        onToggleCamera={() => void callManager.toggleCamera()}
+        onFlipCamera={() => void callManager.flipCamera()}
+        onToggleScreenShare={() => void callManager.toggleScreenShare()}
+        onLeaveCall={() => void callManager.leaveCall()}
+      />
+
       <div className="relative flex-1 flex min-h-0 overflow-hidden datapad-screen bg-canvas">
         <div className="datapad-crt-overlay" />
 
@@ -1522,11 +2074,17 @@ export default function App() {
                 <button
                   type="button"
                   onClick={toggleMode}
-                  aria-label={mode === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
-                  title={mode === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+                  aria-label={
+                    resolvedMode === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'
+                  }
+                  title={resolvedMode === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
                   className="min-h-[38px] min-w-[38px] theme-control text-muted hover:bg-subtle hover:text-ink flex items-center justify-center transition-colors"
                 >
-                  {mode === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+                  {resolvedMode === 'dark' ? (
+                    <Sun className="w-4 h-4" />
+                  ) : (
+                    <Moon className="w-4 h-4" />
+                  )}
                 </button>
               )}
               <button
@@ -1730,10 +2288,16 @@ export default function App() {
                     <button
                       type="button"
                       onClick={toggleMode}
-                      aria-label={mode === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+                      aria-label={
+                        resolvedMode === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'
+                      }
                       className="min-h-[44px] min-w-[44px] theme-control text-muted hover:bg-subtle hover:text-ink flex items-center justify-center"
                     >
-                      {mode === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+                      {resolvedMode === 'dark' ? (
+                        <Sun className="w-4 h-4" />
+                      ) : (
+                        <Moon className="w-4 h-4" />
+                      )}
                     </button>
                   )}
                   {activeSection === 'rooms' ? (
@@ -1876,6 +2440,8 @@ export default function App() {
                   typingNames={activeTypingNames}
                   isCloudMode={isCloudMode}
                   showInfoPanel={showInfoPanel}
+                  highlightMessageId={highlightMessageId}
+                  onClearHighlight={() => setHighlightMessageId(null)}
                   onToggleInfoPanel={() => setShowInfoPanel((prev) => !prev)}
                   onBackMobile={() => {
                     setMobileChatOpen(false);
@@ -1885,7 +2451,21 @@ export default function App() {
                   onUploadFile={handleUploadFile}
                   onEditMessage={handleEditMessage}
                   onDeleteMessage={handleDeleteMessage}
+                  onToggleReaction={handleToggleReaction}
+                  onUpdatePinnedNote={(text) => handleUpdatePinnedNote(activeChannel.id, text)}
+                  onSearchMessages={handleSearchMessages}
+                  onJumpToSearchResult={handleJumpToSearchResult}
                   onTypingChange={handleTypingChange}
+                  uploadProgress={uploadProgress}
+                  activeCall={callManager.activeCallsByChannel[activeChannel.id] || null}
+                  isInThisCall={callManager.currentCallChannelId === activeChannel.id}
+                  onStartCall={(mode) => void callManager.startOrJoinCall(activeChannel, mode)}
+                  onOpenActiveCall={() => callManager.setIsMinimized(false)}
+                  onResolveCloudAttachment={
+                    isCloudMode && cloudSession
+                      ? (attId) => loadCloudAttachmentUrl(cloudSession.householdId, attId)
+                      : undefined
+                  }
                 />
               </div>
 
@@ -1897,6 +2477,9 @@ export default function App() {
                     onClose={() => setShowInfoPanel(false)}
                     onUpdateDefaultTtl={async (nextTtl) => {
                       await handleUpdateDefaultTtl(activeChannel.id, nextTtl);
+                    }}
+                    onUpdatePinnedNote={async (text) => {
+                      await handleUpdatePinnedNote(activeChannel.id, text);
                     }}
                     onClearRoomMedia={async () => {
                       await handleRunCleanup({
@@ -1926,6 +2509,9 @@ export default function App() {
                       onClose={() => setShowInfoPanel(false)}
                       onUpdateDefaultTtl={async (nextTtl) => {
                         await handleUpdateDefaultTtl(activeChannel.id, nextTtl);
+                      }}
+                      onUpdatePinnedNote={async (text) => {
+                        await handleUpdatePinnedNote(activeChannel.id, text);
                       }}
                       onClearRoomMedia={async () => {
                         await handleRunCleanup({
@@ -1979,6 +2565,12 @@ export default function App() {
                 onInstallersChange={setInstallers}
                 onRunCleanup={handleRunCleanup}
                 onStartDirectMessage={(id) => void handleStartDirectMessage(id)}
+                onUpdateProfile={handleUpdateProfile}
+                onChangePasscode={!isCloudMode ? handleChangePasscode : undefined}
+                onDownloadVaultBackup={!isCloudMode ? handleDownloadVaultBackup : undefined}
+                onRestoreVaultBackup={!isCloudMode ? handleRestoreVaultBackup : undefined}
+                canRemoveMembers={!isCloudMode || cloudSession?.role === 'owner'}
+                onRemoveMember={handleRemoveMember}
                 onLockDevice={handleLockDevice}
               />
             </div>

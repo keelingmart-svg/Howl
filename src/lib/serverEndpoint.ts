@@ -27,6 +27,11 @@ export interface DesktopHostBridge {
 
 export interface AndroidNativeBridge {
   notify: (title: string, body: string, channelId: string) => void;
+  notifyCall?: (title: string, body: string, channelId: string, mode?: string) => void;
+  cancelCallNotification?: () => void;
+  notifyMissedCall?: (title: string, body: string, channelId: string) => void;
+  consumePendingCallAction?: () => string;
+  setCallWakeLock?: (active: boolean) => void;
   requestNotificationPermission: () => void;
   getNotificationStatus: () => string;
   consumePendingChannel: () => string;
@@ -51,8 +56,10 @@ export interface AndroidNativeBridge {
     base64Data: string,
     textField: string,
     ttlSeconds: string,
+    replyToId: string,
     timeoutMs: number,
   ) => void;
+  discoverServersAsync?: (requestId: string, timeoutMs: number) => void;
 }
 
 declare global {
@@ -60,6 +67,7 @@ declare global {
     howlDesktop?: DesktopHostBridge;
     HowlAndroid?: AndroidNativeBridge;
     __howlNativeHttpResolve?: (requestId: string, rawJson: string) => void;
+    __howlDiscoveryResolve?: (requestId: string, rawJson: string) => void;
     Capacitor?: {
       isNativePlatform?: () => boolean;
       getPlatform?: () => string;

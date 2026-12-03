@@ -49,9 +49,9 @@
    ============================================================================ */
 :root,
 html[data-theme="midnight-forest"] {
-  --font-display-active: "Fraunces", Georgia, serif;
-  --font-sans-active: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --display-tracking: -0.015em;
+  --font-display-active: "MTEurostyle", "Eurostile", "EuroStyle", "EuroStyle Normal", "Michroma", "Chakra Petch", sans-serif;
+  --font-sans-active: "MTEurostyle", "Eurostile", "EuroStyle", "Chakra Petch", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --display-tracking: 0.02em;
   --radius-card: 1rem;
   --radius-control: 0.75rem;
   --radius-bubble: 1rem;
@@ -448,6 +448,298 @@ html[data-theme="datapad"][data-faction="jedi"].dark {
 
   --scrollbar-thumb: #283D52;
   --scrollbar-thumb-hover: #3B5773;
+}
+
+/* ============================================================================
+   PRESET 3: NORDIC FROST (Crisp Glacial Slate & Arctic Cyan)
+   ============================================================================ */
+html[data-theme="nordic-frost"] {
+  --radius-card: 0.875rem;
+  --radius-control: 0.65rem;
+  --radius-bubble: 0.9rem;
+
+  --bg-canvas: #F4F7FA;
+  --bg-surface: #FFFFFF;
+  --bg-surface-glass: rgba(255, 255, 255, 0.94);
+  --bg-subtle: #E7EEF5;
+  --border-edge: #CFDCE8;
+  --text-ink: #13212E;
+  --text-muted: #52677B;
+
+  --color-accent-base: #1D6E96;
+  --color-accent-strong: #155879;
+  --color-accent-tint: #E3F2FA;
+  --color-accent-fg: #F7FCFF;
+  --color-accent-text: #165D80;
+
+  --bg-bubble-out: #1A5E82;
+  --fg-bubble-out: #F4FAFE;
+  --bg-bubble-in: #E7EEF5;
+
+  --color-warn-base: #B07219;
+  --color-warn-tint: #FBF4E5;
+  --color-warn-border: #E5C891;
+  --color-warn-text: #85530E;
+
+  --color-danger-base: #A83E42;
+  --color-danger-text: #A83E42;
+
+  --bg-bezel: #E2EBF3;
+  --border-bezel: #C7D6E4;
+  --scrollbar-thumb: #BDCDDC;
+  --scrollbar-thumb-hover: #9BB4CA;
+}
+
+html[data-theme="nordic-frost"].dark {
+  --bg-canvas: #0B1218;
+  --bg-surface: #121D26;
+  --bg-surface-glass: rgba(18, 29, 38, 0.93);
+  --bg-subtle: #192834;
+  --border-edge: #263B4C;
+  --text-ink: #EAF3FA;
+  --text-muted: #8FA8BC;
+
+  --color-accent-base: #3697C4;
+  --color-accent-strong: #2982AC;
+  --color-accent-tint: #132C3C;
+  --color-accent-fg: #07131B;
+  --color-accent-text: #72C7ED;
+
+  --bg-bubble-out: #1B5878;
+  --fg-bubble-out: #EFF8FD;
+  --bg-bubble-in: #192834;
+
+  --color-warn-base: #D19438;
+  --color-warn-tint: #2A2112;
+  --color-warn-border: #5E4721;
+  --color-warn-text: #F0C479;
+
+  --color-danger-base: #D1565B;
+  --color-danger-text: #F39094;
+
+  --bg-bezel: #070C11;
+  --border-bezel: #1F3242;
+  --scrollbar-thumb: #2A4154;
+  --scrollbar-thumb-hover: #3D5B73;
+}
+
+/* ============================================================================
+   PRESET 4: WARM HEARTH (Cozy Sandstone, Terracotta & Cedar)
+   ============================================================================ */
+html[data-theme="warm-hearth"] {
+  --radius-card: 1rem;
+  --radius-control: 0.75rem;
+  --radius-bubble: 1rem;
+
+  --bg-canvas: #FAF6F1;
+  --bg-surface: #FFFFFF;
+  --bg-surface-glass: rgba(255, 255, 255, 0.94);
+  --bg-subtle: #F2EAE1;
+  --border-edge: #E3D6C8;
+  --text-ink: #271E19;
+  --text-muted: #705F54;
+
+  --color-accent-base: #B8542C;
+  --color-accent-strong: #9B4320;
+  --color-accent-tint: #FCECE4;
+  --color-accent-fg: #FFFBF8;
+  --color-accent-text: #9E4420;
+
+  --bg-bubble-out: #A64A25;
+  --fg-bubble-out: #FFF9F5;
+  --bg-bubble-in: #F2EAE1;
+
+  --color-warn-base: #B37218;
+  --color-warn-tint: #FCF4E3;
+  --color-warn-border: #E5C58E;
+  --color-warn-text: #87520C;
+
+  --color-danger-base: #9E3834;
+  --color-danger-text: #9E3834;
+
+  --bg-bezel: #EEE4D9;
+  --border-bezel: #DCCBBD;
+  --scrollbar-thumb: #D4C3B4;
+  --scrollbar-thumb-hover: #BBA593;
+}
+
+html[data-theme="warm-hearth"].dark {
+  --bg-canvas: #14100E;
+  --bg-surface: #1D1714;
+  --bg-surface-glass: rgba(29, 23, 20, 0.93);
+  --bg-subtle: #28201C;
+  --border-edge: #3B2F29;
+  --text-ink: #F5EEE8;
+  --text-muted: #AC9A8E;
+
+  --color-accent-base: #D97245;
+  --color-accent-strong: #C25E33;
+  --color-accent-tint: #311F17;
+  --color-accent-fg: #140D0A;
+  --color-accent-text: #F2A07B;
+
+  --bg-bubble-out: #8F4222;
+  --fg-bubble-out: #FFF5F0;
+  --bg-bubble-in: #28201C;
+
+  --color-warn-base: #D6963A;
+  --color-warn-tint: #2C2113;
+  --color-warn-border: #614720;
+  --color-warn-text: #F2C57E;
+
+  --color-danger-base: #CF554E;
+  --color-danger-text: #F2918B;
+
+  --bg-bezel: #0E0B09;
+  --border-bezel: #312722;
+  --scrollbar-thumb: #40332D;
+  --scrollbar-thumb-hover: #57453D;
+}
+
+/* ============================================================================
+   PRESET 5: OBSIDIAN OLED (True Pitch-Black OLED & Crisp Indigo)
+   ============================================================================ */
+html[data-theme="obsidian-oled"] {
+  --radius-card: 0.75rem;
+  --radius-control: 0.6rem;
+  --radius-bubble: 0.85rem;
+
+  --bg-canvas: #F7F8FA;
+  --bg-surface: #FFFFFF;
+  --bg-surface-glass: rgba(255, 255, 255, 0.95);
+  --bg-subtle: #ECEEF3;
+  --border-edge: #D5DAE4;
+  --text-ink: #111319;
+  --text-muted: #586070;
+
+  --color-accent-base: #4353D8;
+  --color-accent-strong: #3443C0;
+  --color-accent-tint: #ECEEFF;
+  --color-accent-fg: #FFFFFF;
+  --color-accent-text: #3847C4;
+
+  --bg-bubble-out: #3B49C4;
+  --fg-bubble-out: #F7F8FF;
+  --bg-bubble-in: #ECEEF3;
+
+  --color-warn-base: #B37218;
+  --color-warn-tint: #FCF4E4;
+  --color-warn-border: #E5C68F;
+  --color-warn-text: #85520C;
+
+  --color-danger-base: #B23B40;
+  --color-danger-text: #B23B40;
+
+  --bg-bezel: #E5E8EF;
+  --border-bezel: #CBD1DE;
+  --scrollbar-thumb: #C3C9D6;
+  --scrollbar-thumb-hover: #A2ABBE;
+}
+
+html[data-theme="obsidian-oled"].dark {
+  --bg-canvas: #000000;
+  --bg-surface: #0A0B0E;
+  --bg-surface-glass: rgba(10, 11, 14, 0.94);
+  --bg-subtle: #14161C;
+  --border-edge: #242834;
+  --text-ink: #F5F7FC;
+  --text-muted: #8E97AB;
+
+  --color-accent-base: #6778FF;
+  --color-accent-strong: #5466EE;
+  --color-accent-tint: #161B38;
+  --color-accent-fg: #070914;
+  --color-accent-text: #9BA7FF;
+
+  --bg-bubble-out: #3746BA;
+  --fg-bubble-out: #F5F7FF;
+  --bg-bubble-in: #14161C;
+
+  --color-warn-base: #DA9B3C;
+  --color-warn-tint: #261D0F;
+  --color-warn-border: #59431C;
+  --color-warn-text: #F4C980;
+
+  --color-danger-base: #DA565B;
+  --color-danger-text: #F59296;
+
+  --bg-bezel: #000000;
+  --border-bezel: #1E222D;
+  --scrollbar-thumb: #282D3B;
+  --scrollbar-thumb-hover: #3B4257;
+}
+
+/* ============================================================================
+   PRESET 6: SUNSET ORCHARD (Plum Twilight & Warm Rose Coral)
+   ============================================================================ */
+html[data-theme="sunset-orchard"] {
+  --radius-card: 1rem;
+  --radius-control: 0.75rem;
+  --radius-bubble: 1rem;
+
+  --bg-canvas: #FBF6F3;
+  --bg-surface: #FFFFFF;
+  --bg-surface-glass: rgba(255, 255, 255, 0.94);
+  --bg-subtle: #F3E9E6;
+  --border-edge: #E5D3CE;
+  --text-ink: #271B20;
+  --text-muted: #705962;
+
+  --color-accent-base: #B3455C;
+  --color-accent-strong: #96364A;
+  --color-accent-tint: #FCECF0;
+  --color-accent-fg: #FFF9FA;
+  --color-accent-text: #9C384E;
+
+  --bg-bubble-out: #8F3851;
+  --fg-bubble-out: #FFF7F9;
+  --bg-bubble-in: #F3E9E6;
+
+  --color-warn-base: #B86F1B;
+  --color-warn-tint: #FDF3E4;
+  --color-warn-border: #E8C591;
+  --color-warn-text: #8C510E;
+
+  --color-danger-base: #A8373B;
+  --color-danger-text: #A8373B;
+
+  --bg-bezel: #EFE2DE;
+  --border-bezel: #DEC9C3;
+  --scrollbar-thumb: #D7C1BC;
+  --scrollbar-thumb-hover: #BDA19A;
+}
+
+html[data-theme="sunset-orchard"].dark {
+  --bg-canvas: #141016;
+  --bg-surface: #1D1720;
+  --bg-surface-glass: rgba(29, 23, 32, 0.93);
+  --bg-subtle: #28202C;
+  --border-edge: #3D3143;
+  --text-ink: #F7EFF4;
+  --text-muted: #AD99AB;
+
+  --color-accent-base: #DB6980;
+  --color-accent-strong: #C5546B;
+  --color-accent-tint: #331B24;
+  --color-accent-fg: #160B0F;
+  --color-accent-text: #F59DB0;
+
+  --bg-bubble-out: #7F324B;
+  --fg-bubble-out: #FFF5F8;
+  --bg-bubble-in: #28202C;
+
+  --color-warn-base: #DBA044;
+  --color-warn-tint: #2D2213;
+  --color-warn-border: #624A22;
+  --color-warn-text: #F4CB87;
+
+  --color-danger-base: #D9575B;
+  --color-danger-text: #F59497;
+
+  --bg-bezel: #0E0B10;
+  --border-bezel: #322737;
+  --scrollbar-thumb: #413448;
+  --scrollbar-thumb-hover: #594863;
 }
 
 /* ============================================================================

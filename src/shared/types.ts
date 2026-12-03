@@ -11,6 +11,22 @@ export interface Member {
   online: boolean;
   lastSeenAt: number;
   joinedAt: number;
+  role?: 'owner' | 'member';
+}
+
+export const QUICK_REACTION_EMOJIS = ['❤️', '👍', '😂', '😮', '🙏', '🎉'] as const;
+
+export interface PinnedNote {
+  text: string;
+  updatedBy: string;
+  updatedAt: number;
+}
+
+export interface MessageReplyRef {
+  id: string;
+  senderName: string;
+  textPreview: string;
+  hasAttachment: boolean;
 }
 
 export interface Channel {
@@ -25,6 +41,7 @@ export interface Channel {
   lastMessagePreview: string;
   lastSenderName: string;
   isSystem?: boolean;
+  pinnedNote?: PinnedNote | null;
 }
 
 export interface AttachmentMeta {
@@ -34,6 +51,52 @@ export interface AttachmentMeta {
   sizeBytes: number;
   isImage: boolean;
   downloadUrl: string;
+  chunkCount?: number;
+}
+
+export interface UploadProgressInfo {
+  loadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  fileName: string;
+  phase?: 'uploading' | 'finalizing';
+}
+
+export type CallMediaMode = 'audio' | 'video';
+
+export interface CallParticipant {
+  memberId: string;
+  memberName: string;
+  memberTone: AvatarTone;
+  joinedAt: number;
+  muted: boolean;
+  cameraOff: boolean;
+  screenSharing: boolean;
+}
+
+export interface ActiveCallInfo {
+  channelId: string;
+  channelName: string;
+  channelType: ChannelType;
+  mode: CallMediaMode;
+  startedById: string;
+  startedByName: string;
+  startedAt: number;
+  lastHeartbeatAt?: number;
+  allowedMemberIds?: string[];
+  participants: CallParticipant[];
+}
+
+export type CallSignalKind = 'offer' | 'answer' | 'ice' | 'renegotiate';
+
+export interface CallSignalPayload {
+  id: string;
+  channelId: string;
+  fromMemberId: string;
+  toMemberId: string;
+  kind: CallSignalKind;
+  data: unknown;
+  createdAt: number;
 }
 
 export interface ChatMessage {
@@ -47,6 +110,28 @@ export interface ChatMessage {
   createdAt: number;
   editedAt?: number | null;
   expiresAt: number | null;
+  replyTo?: MessageReplyRef | null;
+  reactions?: Record<string, string[]>;
+}
+
+export interface SearchMessageHit {
+  messageId: string;
+  channelId: string;
+  channelName: string;
+  senderName: string;
+  senderTone?: AvatarTone;
+  text: string;
+  attachmentName: string | null;
+  createdAt: number;
+}
+
+export interface DiscoveredServer {
+  householdName: string;
+  url: string;
+  protocol: 'http' | 'https';
+  port: number;
+  discoveredVia?: 'udp' | 'subnet';
+  localUrls?: string[];
 }
 
 export interface GalleryItem {
@@ -154,7 +239,12 @@ export type WsServerEvent =
   | {type: 'presence:update'; members: Member[]}
   | {type: 'typing:update'; channelId: string; memberId: string; memberName: string; isTyping: boolean}
   | {type: 'storage:updated'; storage: StorageStats}
-  | {type: 'installers:updated'; installers: StandaloneInstallersInfo};
+  | {type: 'installers:updated'; installers: StandaloneInstallersInfo}
+  | {type: 'state:restored'}
+  | {type: 'call:state'; calls: ActiveCallInfo[]}
+  | {type: 'call:updated'; channelId: string; call: ActiveCallInfo | null}
+  | {type: 'call:declined'; channelId: string; memberId: string; memberName: string}
+  | {type: 'call:signal'; signal: CallSignalPayload};
 
 export const SELF_DESTRUCT_OPTIONS: Array<{value: SelfDestructSeconds; label: string; shortLabel: string}> = [
   {value: 0, label: 'Keep until cleared', shortLabel: 'Off'},

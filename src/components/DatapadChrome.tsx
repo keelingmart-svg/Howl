@@ -1,4 +1,4 @@
-import React, {useEffect, useState} from 'react';
+import React from 'react';
 import {MonitorPlay, Moon, Sparkles, Sun, Volume2, VolumeX} from 'lucide-react';
 import {useTheme} from '../hooks/useTheme';
 import type {ThemePreset} from '../hooks/useTheme';
@@ -143,19 +143,15 @@ export function getDatapadCopy(preset: ThemePreset): DatapadCopy {
 }
 
 interface DatapadBezelBarProps {
-  wsConnected: boolean;
-  authenticated: boolean;
+  wsConnected?: boolean;
+  authenticated?: boolean;
   householdName: string;
 }
 
-export const DatapadBezelBar: React.FC<DatapadBezelBarProps> = ({
-  wsConnected,
-  authenticated,
-  householdName,
-}) => {
+export const DatapadBezelBar: React.FC<DatapadBezelBarProps> = ({householdName}) => {
   const {
     preset,
-    mode,
+    resolvedMode,
     datapadGlyphs,
     datapadScanlines,
     datapadSound,
@@ -165,28 +161,12 @@ export const DatapadBezelBar: React.FC<DatapadBezelBarProps> = ({
     setDatapadSound,
     playCue,
   } = useTheme();
-  const [clock, setClock] = useState(() =>
-    new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', hour12: false}),
-  );
-
-  useEffect(() => {
-    if (preset !== 'datapad') return;
-    const tick = () =>
-      setClock(
-        new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', hour12: false}),
-      );
-    tick();
-    const id = window.setInterval(tick, 15000);
-    return () => window.clearInterval(id);
-  }, [preset]);
 
   if (preset !== 'datapad') return null;
 
-  const signalActive = !authenticated || wsConnected;
-
   return (
     <div className="shrink-0 h-9 px-2.5 sm:px-3.5 bg-bezel border-b border-bezel-edge flex items-center justify-between gap-2 text-[11px] select-none">
-      {/* Left: Howling Wolf + Brand + Optional Amber Aurebesh (no faction name or crest) */}
+      {/* Left: Howling Wolf + Brand + Optional Amber Aurebesh */}
       <div className="flex items-center gap-2 min-w-0">
         <HowlWolfIcon className="w-5 h-5 text-ink shrink-0" />
         <span className="font-display text-xs font-semibold tracking-wider text-ink whitespace-nowrap">
@@ -196,86 +176,70 @@ export const DatapadBezelBar: React.FC<DatapadBezelBarProps> = ({
         <span className="hidden md:inline text-muted truncate">· {householdName}</span>
       </div>
 
-      {/* Right: Real Home-Wi-Fi Signal Bars, Live Local Clock, Hardware Quick Toggles */}
-      <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-        {/* Real Home LAN WebSocket Signal Bars */}
-        <div
-          title={signalActive ? 'Home LAN link active' : 'Reconnecting to home network'}
-          className="flex items-end gap-[2px] h-3"
+      {/* Right: Hardware Quick Toggles */}
+      <div className="flex items-center gap-1 shrink-0">
+        <button
+          type="button"
+          onClick={() => {
+            setDatapadGlyphs(!datapadGlyphs);
+            playCue('tap');
+          }}
+          aria-label={datapadGlyphs ? 'Hide Aurebesh script' : 'Show Aurebesh script'}
+          title={datapadGlyphs ? 'Aurebesh on (click to remove)' : 'Aurebesh hidden'}
+          className={`w-7 h-7 rounded flex items-center justify-center transition-colors ${
+            datapadGlyphs ? 'text-accent-ink bg-accent-soft' : 'text-muted hover:text-ink'
+          }`}
         >
-          <span
-            className={`w-[3px] h-1.5 rounded-[1px] ${signalActive ? 'bg-accent' : 'bg-warn'}`}
-          />
-          <span
-            className={`w-[3px] h-2.5 rounded-[1px] ${signalActive ? 'bg-accent' : 'bg-edge'}`}
-          />
-          <span
-            className={`w-[3px] h-3 rounded-[1px] ${signalActive ? 'bg-accent' : 'bg-edge'}`}
-          />
-        </div>
+          <Sparkles className="w-3.5 h-3.5" />
+        </button>
 
-        <span className="font-mono-tabular text-muted text-[11px]">{clock}</span>
+        <button
+          type="button"
+          onClick={() => {
+            const next = !datapadSound;
+            setDatapadSound(next);
+            if (next) playCue('tap', true);
+          }}
+          aria-label={datapadSound ? 'Mute datapad sounds' : 'Enable datapad sounds'}
+          title={datapadSound ? 'Datapad audio on' : 'Datapad audio muted'}
+          className={`w-7 h-7 rounded flex items-center justify-center transition-colors ${
+            datapadSound ? 'text-accent-ink bg-accent-soft' : 'text-muted hover:text-ink'
+          }`}
+        >
+          {datapadSound ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+        </button>
 
-        <div className="flex items-center gap-1 border-l border-bezel-edge pl-2">
-          <button
-            type="button"
-            onClick={() => {
-              setDatapadGlyphs(!datapadGlyphs);
-              playCue('tap');
-            }}
-            aria-label={datapadGlyphs ? 'Hide Aurebesh script' : 'Show Aurebesh script'}
-            title={datapadGlyphs ? 'Aurebesh on (click to remove)' : 'Aurebesh hidden'}
-            className={`w-7 h-7 rounded flex items-center justify-center transition-colors ${
-              datapadGlyphs ? 'text-accent-ink bg-accent-soft' : 'text-muted hover:text-ink'
-            }`}
-          >
-            <Sparkles className="w-3.5 h-3.5" />
-          </button>
+        <button
+          type="button"
+          onClick={() => {
+            setDatapadScanlines(!datapadScanlines);
+            playCue('tap');
+          }}
+          aria-label={datapadScanlines ? 'Disable CRT scanlines' : 'Enable CRT scanlines'}
+          title={datapadScanlines ? 'CRT scanlines on' : 'CRT scanlines off'}
+          className={`w-7 h-7 rounded flex items-center justify-center transition-colors ${
+            datapadScanlines ? 'text-accent-ink bg-accent-soft' : 'text-muted hover:text-ink'
+          }`}
+        >
+          <MonitorPlay className="w-3.5 h-3.5" />
+        </button>
 
-          <button
-            type="button"
-            onClick={() => {
-              const next = !datapadSound;
-              setDatapadSound(next);
-              if (next) playCue('tap', true);
-            }}
-            aria-label={datapadSound ? 'Mute datapad sounds' : 'Enable datapad sounds'}
-            title={datapadSound ? 'Datapad audio on' : 'Datapad audio muted'}
-            className={`w-7 h-7 rounded flex items-center justify-center transition-colors ${
-              datapadSound ? 'text-accent-ink bg-accent-soft' : 'text-muted hover:text-ink'
-            }`}
-          >
-            {datapadSound ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setDatapadScanlines(!datapadScanlines);
-              playCue('tap');
-            }}
-            aria-label={datapadScanlines ? 'Disable CRT scanlines' : 'Enable CRT scanlines'}
-            title={datapadScanlines ? 'CRT scanlines on' : 'CRT scanlines off'}
-            className={`w-7 h-7 rounded flex items-center justify-center transition-colors ${
-              datapadScanlines ? 'text-accent-ink bg-accent-soft' : 'text-muted hover:text-ink'
-            }`}
-          >
-            <MonitorPlay className="w-3.5 h-3.5" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              toggleMode();
-              playCue('tap');
-            }}
-            aria-label={mode === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
-            title={mode === 'dark' ? 'Light mode' : 'Dark mode'}
-            className="w-7 h-7 rounded flex items-center justify-center text-muted hover:text-ink transition-colors"
-          >
-            {mode === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={() => {
+            toggleMode();
+            playCue('tap');
+          }}
+          aria-label={resolvedMode === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+          title={resolvedMode === 'dark' ? 'Light mode' : 'Dark mode'}
+          className="w-7 h-7 rounded flex items-center justify-center text-muted hover:text-ink transition-colors"
+        >
+          {resolvedMode === 'dark' ? (
+            <Sun className="w-3.5 h-3.5" />
+          ) : (
+            <Moon className="w-3.5 h-3.5" />
+          )}
+        </button>
       </div>
     </div>
   );

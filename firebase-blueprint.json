@@ -206,6 +206,10 @@
         },
         "isSystem": {
           "type": "boolean"
+        },
+        "pinnedNote": {
+          "type": "object",
+          "description": "Optional pinned family note ({text, updatedBy, updatedAt}) for the room."
         }
       },
       "required": [
@@ -287,6 +291,14 @@
         "expiresAt": {
           "type": "integer",
           "description": "Optional epoch millisecond timestamp for self-destructing messages."
+        },
+        "replyTo": {
+          "type": "object",
+          "description": "Optional quoted reply snapshot ({id, senderName, textPreview, hasAttachment})."
+        },
+        "reactions": {
+          "type": "object",
+          "description": "Optional map of allowed quick-reaction emoji keys to bounded arrays of member UIDs."
         }
       },
       "required": [
@@ -351,8 +363,12 @@
         },
         "dataUrl": {
           "type": "string",
-          "minLength": 10,
+          "minLength": 0,
           "maxLength": 680000
+        },
+        "chunkCount": {
+          "type": "integer",
+          "description": "Number of chunks in attachments/{attachmentId}/chunks when > 0 (supports up to 15 MB)."
         },
         "createdAt": {
           "type": "string",
@@ -369,6 +385,191 @@
         "sizeBytes",
         "isImage",
         "dataUrl",
+        "createdAt"
+      ]
+    },
+    "AttachmentChunk": {
+      "title": "AttachmentChunk",
+      "description": "Base64 slice (~420 KB raw) belonging to a chunked Cloud Sync attachment up to 15 MB.",
+      "type": "object",
+      "properties": {
+        "index": {
+          "type": "integer"
+        },
+        "attachmentId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "householdId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "channelId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "senderId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "dataBase64": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 660000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["index", "attachmentId", "householdId", "channelId", "senderId", "dataBase64", "createdAt"]
+    },
+    "CallSession": {
+      "title": "CallSession",
+      "description": "Active voice or video call room state for a DM or household channel (max 6 participants).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "householdId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "channelId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "channelName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "channelType": {
+          "type": "string",
+          "enum": ["group", "room", "dm"]
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["audio", "video"]
+        },
+        "startedById": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "startedByName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "startedAt": {
+          "type": "integer"
+        },
+        "lastHeartbeatAt": {
+          "type": "integer",
+          "description": "Epoch ms of the most recent active participant heartbeat used to expire abandoned sessions."
+        },
+        "allowedMemberIds": {
+          "type": "array",
+          "description": "Bounded DM participant UIDs (length 2 for dm calls, empty array for group/room calls) enforcing strict DM call isolation in list queries."
+        },
+        "participants": {
+          "type": "array",
+          "description": "Active call participants (bounded max 6)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "householdId",
+        "channelId",
+        "channelName",
+        "channelType",
+        "mode",
+        "startedById",
+        "startedByName",
+        "startedAt",
+        "participants",
+        "updatedAt"
+      ]
+    },
+    "CallSignal": {
+      "title": "CallSignal",
+      "description": "Targeted ephemeral WebRTC SDP offer/answer/renegotiate or ICE candidate signal between two call participants.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "householdId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "channelId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fromMemberId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "toMemberId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["offer", "answer", "ice", "renegotiate"]
+        },
+        "payloadJson": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 65000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "householdId",
+        "channelId",
+        "fromMemberId",
+        "toMemberId",
+        "kind",
+        "payloadJson",
         "createdAt"
       ]
     },
@@ -434,7 +635,19 @@
     },
     "/households/{householdId}/attachments/{attachmentId}": {
       "schema": { "$ref": "#/entities/Attachment" },
-      "description": "Compressed photo and small file payloads strictly bounded under 1MB."
+      "description": "Inline or chunked file attachment header supporting up to 15 MB."
+    },
+    "/households/{householdId}/attachments/{attachmentId}/chunks/{chunkIndex}": {
+      "schema": { "$ref": "#/entities/AttachmentChunk" },
+      "description": "Ordered base64 chunks for large Cloud Sync attachments."
+    },
+    "/households/{householdId}/calls/{channelId}": {
+      "schema": { "$ref": "#/entities/CallSession" },
+      "description": "Active voice or video call room state scoped strictly to channel participants."
+    },
+    "/households/{householdId}/calls/{channelId}/signals/{signalId}": {
+      "schema": { "$ref": "#/entities/CallSignal" },
+      "description": "Targeted WebRTC SDP and ICE signaling documents."
     },
     "/households/{householdId}/typing/{memberId}": {
       "schema": { "$ref": "#/entities/TypingState" },

@@ -1,6 +1,7 @@
 // server.ts
 import "dotenv/config";
 import crypto from "node:crypto";
+import dgram from "node:dgram";
 import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
@@ -12,6 +13,11 @@ import express from "express";
 import multer from "multer";
 import QRCode from "qrcode";
 import { WebSocketServer } from "ws";
+
+// src/shared/types.ts
+var QUICK_REACTION_EMOJIS = ["\u2764\uFE0F", "\u{1F44D}", "\u{1F602}", "\u{1F62E}", "\u{1F64F}", "\u{1F389}"];
+
+// server.ts
 var __filename = fileURLToPath(import.meta.url);
 var __dirname = path.dirname(__filename);
 var PORT = Number(process.env.PORT) || 3e3;
@@ -22,6 +28,7 @@ var ENV_PASSCODE = (process.env.HOUSEHOLD_PASSCODE || "").trim();
 var ENV_SESSION_SECRET = (process.env.SESSION_SECRET || "").trim();
 var DATA_DIR = process.env.HOWL_DATA_DIR ? path.resolve(process.env.HOWL_DATA_DIR) : path.resolve(__dirname, "data");
 var UPLOADS_DIR = path.resolve(DATA_DIR, "uploads");
+var UPLOAD_CHUNKS_DIR = path.resolve(DATA_DIR, "upload-chunks");
 var INSTALLERS_DIR = path.resolve(DATA_DIR, "installers");
 var RELEASE_DIR = path.resolve(__dirname, "release");
 var STATE_FILE = path.resolve(DATA_DIR, "howl-state.json");
@@ -30,7 +37,13 @@ var DIST_DIR = process.env.HOWL_DIST_DIR ? path.resolve(process.env.HOWL_DIST_DI
 var DEFAULT_CERT_FILE = path.resolve(CERTS_DIR, "howl-lan.pem");
 var DEFAULT_KEY_FILE = path.resolve(CERTS_DIR, "howl-lan-key.pem");
 var DEFAULT_CA_FILE = path.resolve(CERTS_DIR, "howl-rootCA.pem");
+var MAX_HOME_UPLOAD_BYTES = 500 * 1024 * 1024;
+var UPLOAD_CHUNK_TARGET_BYTES = 4 * 1024 * 1024;
+var MAX_UPLOAD_CHUNK_BYTES = 6 * 1024 * 1024;
+var MAX_UPLOAD_CHUNKS = 200;
+var MAX_CALL_PARTICIPANTS = 6;
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+fs.mkdirSync(UPLOAD_CHUNKS_DIR, { recursive: true });
 fs.mkdirSync(INSTALLERS_DIR, { recursive: true });
 function loadLocalHttpsCredentials() {
   if (!ENABLE_LOCAL_HTTPS) return null;
@@ -121,7 +134,7 @@ function createInitialState() {
         participantIds: [],
         createdAt: now,
         lastMessageAt: now - 2e3,
-        lastMessagePreview: "Share photos or files up to 25 MB over Wi-Fi",
+        lastMessagePreview: "Share photos or files up to 500 MB over Wi-Fi",
         lastSenderName: ""
       }
     ],
@@ -200,12 +213,41 @@ function saveState(nextState) {
   }
 }
 var state = loadState();
-if (!ENV_SESSION_SECRET && !state.sessionSecret) {
+if (!state.sessionSecret) {
   state.sessionSecret = crypto.randomBytes(32).toString("hex");
   saveState(state);
 }
-var SESSION_SECRET = ENV_SESSION_SECRET || state.sessionSecret || crypto.randomBytes(32).toString("hex");
+var activeSessionSecret = state.sessionSecret;
+function getSigningKey() {
+  return ENV_SESSION_SECRET ? `${ENV_SESSION_SECRET}:${activeSessionSecret}` : activeSessionSecret;
+}
+function rotateSessionSecret() {
+  activeSessionSecret = crypto.randomBytes(32).toString("hex");
+  state.sessionSecret = activeSessionSecret;
+}
 var activeClients = /* @__PURE__ */ new Set();
+var activeCalls = /* @__PURE__ */ new Map();
+var chunkUploadSessions = /* @__PURE__ */ new Map();
+function cleanupChunkSessionDir(uploadId) {
+  if (!/^[a-f0-9-]{8,64}$/i.test(uploadId)) return;
+  const sessionDir = path.resolve(UPLOAD_CHUNKS_DIR, uploadId);
+  if (!sessionDir.startsWith(UPLOAD_CHUNKS_DIR + path.sep)) return;
+  try {
+    if (fs.existsSync(sessionDir)) {
+      fs.rmSync(sessionDir, { recursive: true, force: true });
+    }
+  } catch {
+  }
+}
+setInterval(() => {
+  const cutoff = Date.now() - 2 * 60 * 60 * 1e3;
+  for (const [uploadId, session] of chunkUploadSessions.entries()) {
+    if (session.createdAt < cutoff) {
+      chunkUploadSessions.delete(uploadId);
+      cleanupChunkSessionDir(uploadId);
+    }
+  }
+}, 15 * 60 * 1e3);
 var authAttempts = /* @__PURE__ */ new Map();
 function checkAuthRateLimit(ip) {
   const now = Date.now();
@@ -478,6 +520,79 @@ function createZipBuffer(entries) {
   eocd.writeUInt16LE(0, 20);
   return Buffer.concat([...localParts, ...centralParts, eocd]);
 }
+var MAX_RESTORE_ZIP_ENTRIES = 2e3;
+var MAX_RESTORE_UNCOMPRESSED_BYTES = 260 * 1024 * 1024;
+function parseZipBuffer(zipBuf) {
+  if (zipBuf.length < 22) {
+    throw new Error("Uploaded file is not a valid ZIP backup.");
+  }
+  const minPos = Math.max(0, zipBuf.length - 65557);
+  let eocdOffset = -1;
+  for (let i = zipBuf.length - 22; i >= minPos; i--) {
+    if (zipBuf.readUInt32LE(i) === 101010256) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset === -1) {
+    throw new Error("Invalid backup archive (missing ZIP directory).");
+  }
+  const entryCount = zipBuf.readUInt16LE(eocdOffset + 10);
+  const centralSize = zipBuf.readUInt32LE(eocdOffset + 12);
+  const centralOffset = zipBuf.readUInt32LE(eocdOffset + 16);
+  if (entryCount > MAX_RESTORE_ZIP_ENTRIES) {
+    throw new Error("Backup archive contains too many files.");
+  }
+  if (centralOffset + centralSize > zipBuf.length) {
+    throw new Error("Backup archive appears truncated or corrupted.");
+  }
+  const results = [];
+  let cursor = centralOffset;
+  let totalUncompressed = 0;
+  for (let i = 0; i < entryCount; i++) {
+    if (cursor + 46 > zipBuf.length || zipBuf.readUInt32LE(cursor) !== 33639248) {
+      throw new Error("Backup archive central directory is malformed.");
+    }
+    const method = zipBuf.readUInt16LE(cursor + 10);
+    const compSize = zipBuf.readUInt32LE(cursor + 20);
+    const uncompSize = zipBuf.readUInt32LE(cursor + 24);
+    const nameLen = zipBuf.readUInt16LE(cursor + 28);
+    const extraLen = zipBuf.readUInt16LE(cursor + 30);
+    const commentLen = zipBuf.readUInt16LE(cursor + 32);
+    const localOffset = zipBuf.readUInt32LE(cursor + 42);
+    const rawName = zipBuf.subarray(cursor + 46, cursor + 46 + nameLen).toString("utf-8");
+    cursor += 46 + nameLen + extraLen + commentLen;
+    const normalizedName = rawName.replace(/\\/g, "/");
+    if (normalizedName.endsWith("/")) continue;
+    if (!normalizedName || normalizedName.startsWith("/") || normalizedName.includes("..") || /^[a-zA-Z]:/.test(normalizedName)) {
+      throw new Error("Backup archive contains an unsafe file path.");
+    }
+    totalUncompressed += uncompSize;
+    if (totalUncompressed > MAX_RESTORE_UNCOMPRESSED_BYTES) {
+      throw new Error("Backup archive exceeds the maximum 260 MB restore limit.");
+    }
+    if (localOffset + 30 > zipBuf.length || zipBuf.readUInt32LE(localOffset) !== 67324752) {
+      throw new Error("Backup archive local header is malformed.");
+    }
+    const localNameLen = zipBuf.readUInt16LE(localOffset + 26);
+    const localExtraLen = zipBuf.readUInt16LE(localOffset + 28);
+    const dataStart = localOffset + 30 + localNameLen + localExtraLen;
+    if (dataStart + compSize > zipBuf.length) {
+      throw new Error("Backup archive entry data is truncated.");
+    }
+    const compressedSlice = zipBuf.subarray(dataStart, dataStart + compSize);
+    let extracted;
+    if (method === 0) {
+      extracted = Buffer.from(compressedSlice);
+    } else if (method === 8) {
+      extracted = zlib.inflateRawSync(compressedSlice, { maxOutputLength: Math.max(uncompSize + 1024, 1024 * 1024) });
+    } else {
+      throw new Error(`Unsupported ZIP compression method (${method}).`);
+    }
+    results.push({ name: normalizedName, data: extracted });
+  }
+  return results;
+}
 var REQUIRED_KIT_FILES = [
   "package.json",
   "tsconfig.json",
@@ -596,7 +711,7 @@ function signSessionToken(memberId) {
     // 30 days
   };
   const body = Buffer.from(JSON.stringify(payload), "utf-8").toString("base64url");
-  const sig = crypto.createHmac("sha256", SESSION_SECRET).update(body).digest("base64url");
+  const sig = crypto.createHmac("sha256", getSigningKey()).update(body).digest("base64url");
   return `${body}.${sig}`;
 }
 function verifySessionToken(token) {
@@ -604,7 +719,7 @@ function verifySessionToken(token) {
   const parts = token.split(".");
   if (parts.length !== 2) return null;
   const [body, sig] = parts;
-  const expectedSig = crypto.createHmac("sha256", SESSION_SECRET).update(body).digest("base64url");
+  const expectedSig = crypto.createHmac("sha256", getSigningKey()).update(body).digest("base64url");
   const a = Buffer.from(sig);
   const b = Buffer.from(expectedSig);
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
@@ -623,7 +738,7 @@ function verifySessionToken(token) {
 function signFileToken(fileId) {
   const exp = Date.now() + 1e3 * 60 * 60 * 6;
   const data = `${fileId}:${exp}`;
-  const sig = crypto.createHmac("sha256", SESSION_SECRET).update(data).digest("base64url");
+  const sig = crypto.createHmac("sha256", getSigningKey()).update(data).digest("base64url");
   return `${exp}.${sig}`;
 }
 function verifyFileToken(fileId, ft) {
@@ -633,7 +748,7 @@ function verifyFileToken(fileId, ft) {
   const [expStr, sig] = parts;
   const exp = Number(expStr);
   if (!Number.isFinite(exp) || exp < Date.now()) return false;
-  const expectedSig = crypto.createHmac("sha256", SESSION_SECRET).update(`${fileId}:${exp}`).digest("base64url");
+  const expectedSig = crypto.createHmac("sha256", getSigningKey()).update(`${fileId}:${exp}`).digest("base64url");
   const a = Buffer.from(sig);
   const b = Buffer.from(expectedSig);
   return a.length === b.length && crypto.timingSafeEqual(a, b);
@@ -661,7 +776,23 @@ function toPublicMessage(msg) {
     attachment: toPublicAttachment(msg.attachment),
     createdAt: msg.createdAt,
     editedAt: msg.editedAt ?? null,
-    expiresAt: msg.expiresAt
+    expiresAt: msg.expiresAt,
+    replyTo: msg.replyTo ?? null,
+    reactions: msg.reactions ?? {}
+  };
+}
+function buildReplyRefForChannel(channelId, rawReplyId) {
+  if (typeof rawReplyId !== "string" || !rawReplyId.trim()) return null;
+  const target = state.messages.find(
+    (m) => m.id === rawReplyId.trim() && m.channelId === channelId
+  );
+  if (!target) return null;
+  const preview = target.text ? target.text.replace(/\s+/g, " ").trim().slice(0, 140) : target.attachment ? target.attachment.isImage ? "Shared a photo" : target.attachment.originalName.slice(0, 140) : "Message";
+  return {
+    id: target.id,
+    senderName: target.senderName,
+    textPreview: preview,
+    hasAttachment: Boolean(target.attachment)
   };
 }
 function getOnlineMemberIds() {
@@ -705,14 +836,16 @@ function safeUnlinkUpload(storedName) {
     console.error("Failed to unlink upload file:", err);
   }
 }
-function computeStorageStats() {
+function computeStorageStats(memberId) {
   let photoBytes = 0;
   let fileBytes = 0;
   let photoCount = 0;
   let fileCount = 0;
+  let messageCount = 0;
   let expiringMessageCount = 0;
   const channelMap = /* @__PURE__ */ new Map();
   for (const ch of state.channels) {
+    if (memberId && !canAccessChannel(ch, memberId)) continue;
     channelMap.set(ch.id, {
       channelId: ch.id,
       channelName: ch.name,
@@ -722,10 +855,12 @@ function computeStorageStats() {
     });
   }
   for (const msg of state.messages) {
+    const entry = channelMap.get(msg.channelId);
+    if (memberId && !entry) continue;
+    messageCount += 1;
     if (msg.expiresAt !== null) expiringMessageCount += 1;
     if (msg.attachment) {
       const b = msg.attachment.sizeBytes;
-      const entry = channelMap.get(msg.channelId);
       if (msg.attachment.isImage) {
         photoBytes += b;
         photoCount += 1;
@@ -762,10 +897,75 @@ function computeStorageStats() {
     stateBytes,
     photoCount,
     fileCount,
-    messageCount: state.messages.length,
+    messageCount,
     expiringMessageCount,
     byChannel
   };
+}
+function broadcastStorageUpdate() {
+  const statsCache = /* @__PURE__ */ new Map();
+  for (const conn of Array.from(activeClients)) {
+    if (!conn.memberId || conn.ws.readyState !== 1) continue;
+    let payload = statsCache.get(conn.memberId);
+    if (!payload) {
+      payload = JSON.stringify({
+        type: "storage:updated",
+        storage: computeStorageStats(conn.memberId)
+      });
+      statsCache.set(conn.memberId, payload);
+    }
+    try {
+      conn.ws.send(payload, (err) => {
+        if (err) removeDeadClient(conn);
+      });
+    } catch {
+      removeDeadClient(conn);
+    }
+  }
+}
+function getVisibleCalls(memberId) {
+  const visible = [];
+  for (const call of activeCalls.values()) {
+    const ch = state.channels.find((c) => c.id === call.channelId);
+    if (!ch || !canAccessChannel(ch, memberId)) continue;
+    if (call.participants.length > 0) {
+      visible.push(call);
+    }
+  }
+  return visible;
+}
+function broadcastCallUpdate(channel, call) {
+  const recipients = channel.type === "dm" ? channel.participantIds : void 0;
+  broadcastEvent(
+    {
+      type: "call:updated",
+      channelId: channel.id,
+      call
+    },
+    recipients
+  );
+}
+function removeMemberFromActiveCalls(memberId, force = false) {
+  if (!force) {
+    for (const conn of activeClients) {
+      if (conn.memberId === memberId && conn.ws.readyState === 1) {
+        return;
+      }
+    }
+  }
+  for (const [channelId, call] of Array.from(activeCalls.entries())) {
+    const before = call.participants.length;
+    call.participants = call.participants.filter((p) => p.memberId !== memberId);
+    if (call.participants.length === before) continue;
+    const ch = state.channels.find((c) => c.id === channelId);
+    if (call.participants.length === 0) {
+      activeCalls.delete(channelId);
+      if (ch) broadcastCallUpdate(ch, null);
+    } else {
+      activeCalls.set(channelId, call);
+      if (ch) broadcastCallUpdate(ch, call);
+    }
+  }
 }
 function refreshChannelPreview(channel) {
   const channelMessages = state.messages.filter((m) => m.channelId === channel.id).sort((a, b) => b.createdAt - a.createdAt);
@@ -811,6 +1011,7 @@ function removeDeadClient(conn) {
     if (member) {
       member.lastSeenAt = Date.now();
     }
+    removeMemberFromActiveCalls(hadMember);
   }
 }
 function broadcastEvent(event, allowedMemberIds) {
@@ -829,16 +1030,47 @@ function broadcastEvent(event, allowedMemberIds) {
     }
   }
 }
+function broadcastExpiredMessagesScoped(removedByChannel) {
+  const sharedMsgIds = [];
+  const sharedChannelIds = [];
+  for (const [chId, msgIds] of removedByChannel.entries()) {
+    const ch = state.channels.find((c) => c.id === chId);
+    if (ch && ch.type === "dm") {
+      broadcastEvent(
+        {
+          type: "messages:expired",
+          messageIds: msgIds,
+          channelIds: [chId]
+        },
+        ch.participantIds
+      );
+    } else {
+      sharedMsgIds.push(...msgIds);
+      sharedChannelIds.push(chId);
+    }
+  }
+  if (sharedMsgIds.length > 0) {
+    broadcastEvent({
+      type: "messages:expired",
+      messageIds: sharedMsgIds,
+      channelIds: sharedChannelIds
+    });
+  }
+}
 function purgeExpiredMessages() {
   const now = Date.now();
   const expiredIds = [];
   const affectedChannelIds = /* @__PURE__ */ new Set();
+  const removedByChannel = /* @__PURE__ */ new Map();
   let freedBytes = 0;
   const remaining = [];
   for (const msg of state.messages) {
     if (msg.expiresAt !== null && msg.expiresAt <= now) {
       expiredIds.push(msg.id);
       affectedChannelIds.add(msg.channelId);
+      const list = removedByChannel.get(msg.channelId) || [];
+      list.push(msg.id);
+      removedByChannel.set(msg.channelId, list);
       if (msg.attachment) {
         freedBytes += msg.attachment.sizeBytes;
         safeUnlinkUpload(msg.attachment.storedName);
@@ -854,15 +1086,8 @@ function purgeExpiredMessages() {
       if (ch) refreshChannelPreview(ch);
     }
     saveState(state);
-    broadcastEvent({
-      type: "messages:expired",
-      messageIds: expiredIds,
-      channelIds: Array.from(affectedChannelIds)
-    });
-    broadcastEvent({
-      type: "storage:updated",
-      storage: computeStorageStats()
-    });
+    broadcastExpiredMessagesScoped(removedByChannel);
+    broadcastStorageUpdate();
   }
   return { removedCount: expiredIds.length, freedBytes };
 }
@@ -890,8 +1115,15 @@ var uploadStorage = multer.diskStorage({
 var upload = multer({
   storage: uploadStorage,
   limits: {
-    fileSize: 25 * 1024 * 1024,
-    // 25 MB per chat attachment
+    fileSize: MAX_HOME_UPLOAD_BYTES,
+    // 500 MB per chat attachment on Home Server
+    files: 1
+  }
+});
+var chunkUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: MAX_UPLOAD_CHUNK_BYTES,
     files: 1
   }
 });
@@ -908,6 +1140,13 @@ var installerUpload = multer({
   limits: {
     fileSize: 220 * 1024 * 1024,
     // 220 MB max for Windows 11 Electron EXE
+    files: 1
+  }
+});
+var restoreUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: MAX_RESTORE_UNCOMPRESSED_BYTES,
     files: 1
   }
 });
@@ -1080,17 +1319,209 @@ app.post("/api/auth/unlock", (req, res) => {
     member: { ...member, online: true }
   });
 });
+app.post("/api/auth/passcode", requireAuth, (req, res) => {
+  if (ENV_PASSCODE) {
+    res.status(400).json({
+      error: "Passcode is locked via HOUSEHOLD_PASSCODE in the server environment."
+    });
+    return;
+  }
+  if (!state.passcodeSalt || !state.passcodeHash) {
+    res.status(400).json({ error: "No household passcode has been configured yet." });
+    return;
+  }
+  const currentPasscode = typeof req.body?.currentPasscode === "string" ? req.body.currentPasscode.trim() : "";
+  const newPasscode = typeof req.body?.newPasscode === "string" ? req.body.newPasscode.trim() : "";
+  const householdNameRaw = typeof req.body?.householdName === "string" ? req.body.householdName.trim() : "";
+  if (!currentPasscode) {
+    res.status(400).json({ error: "Enter your current household passcode." });
+    return;
+  }
+  if (!verifyPasscodeHash(currentPasscode, state.passcodeSalt, state.passcodeHash)) {
+    res.status(401).json({ error: "Current household passcode is incorrect." });
+    return;
+  }
+  if (newPasscode.length < 6 || newPasscode.length > 128) {
+    res.status(400).json({ error: "New household passcode must be between 6 and 128 characters." });
+    return;
+  }
+  if (householdNameRaw && householdNameRaw.length > 48) {
+    res.status(400).json({ error: "Household name must be 48 characters or fewer." });
+    return;
+  }
+  const newSalt = crypto.randomBytes(16).toString("hex");
+  state.passcodeSalt = newSalt;
+  state.passcodeHash = hashPasscode(newPasscode, newSalt);
+  if (householdNameRaw) {
+    state.householdName = householdNameRaw;
+  }
+  rotateSessionSecret();
+  saveState(state);
+  let signedOutCount = 0;
+  for (const client of Array.from(activeClients)) {
+    if (client.memberId && client.memberId !== req.memberId) {
+      signedOutCount++;
+      try {
+        if (client.ws.readyState === 1) {
+          client.ws.send(
+            JSON.stringify({
+              type: "auth:error",
+              message: "Household passcode was changed. Please sign in again with the new passcode."
+            }),
+            () => {
+            }
+          );
+          client.ws.close(4004, "Passcode changed");
+        }
+      } catch {
+      }
+      activeClients.delete(client);
+    }
+  }
+  const freshToken = signSessionToken(req.memberId);
+  broadcastEvent({ type: "presence:update", members: getPublicMembers() });
+  res.json({
+    token: freshToken,
+    householdName: state.householdName,
+    signedOutCount
+  });
+});
 app.get("/api/state", requireAuth, (req, res) => {
   purgeExpiredMessages();
   const response = {
     householdName: state.householdName,
     members: getPublicMembers(),
     channels: getVisibleChannels(req.memberId),
-    storage: computeStorageStats(),
+    storage: computeStorageStats(req.memberId),
     network: getNetworkInfo(req),
     installers: getStandaloneInstallersInfo(true)
   };
   res.json(response);
+});
+app.patch("/api/members/me", requireAuth, (req, res) => {
+  const me = state.members.find((m) => m.id === req.memberId);
+  if (!me) {
+    res.status(404).json({ error: "Member profile not found." });
+    return;
+  }
+  const rawName = typeof req.body?.name === "string" ? req.body.name.trim() : me.name;
+  const toneRaw = req.body?.tone;
+  const nextTone = toneRaw && VALID_TONES.includes(toneRaw) ? toneRaw : me.tone;
+  if (rawName.length < 1 || rawName.length > 32) {
+    res.status(400).json({ error: "Display name must be between 1 and 32 characters." });
+    return;
+  }
+  const collision = state.members.find(
+    (m) => m.id !== me.id && m.name.toLowerCase() === rawName.toLowerCase()
+  );
+  if (collision) {
+    res.status(409).json({ error: "Another family member is already using that name." });
+    return;
+  }
+  const nameChanged = me.name !== rawName;
+  const toneChanged = me.tone !== nextTone;
+  me.name = rawName;
+  me.tone = nextTone;
+  me.lastSeenAt = Date.now();
+  const updatedChannels = [];
+  if (nameChanged) {
+    for (const ch of state.channels) {
+      if (ch.type === "dm" && ch.participantIds.includes(me.id)) {
+        const names = ch.participantIds.map((pid) => state.members.find((m) => m.id === pid)?.name || "Family").join(" & ");
+        ch.name = names;
+        updatedChannels.push(ch);
+      }
+      if (ch.lastSenderName && state.messages.some((m) => m.channelId === ch.id && m.senderId === me.id)) {
+        refreshChannelPreview(ch);
+      }
+    }
+  }
+  if (nameChanged || toneChanged) {
+    for (const msg of state.messages) {
+      if (msg.senderId === me.id) {
+        msg.senderName = me.name;
+        msg.senderTone = me.tone;
+      }
+    }
+  }
+  saveState(state);
+  const publicMembers = getPublicMembers();
+  broadcastEvent({ type: "presence:update", members: publicMembers });
+  for (const ch of updatedChannels) {
+    broadcastEvent({ type: "channel:updated", channel: ch }, ch.participantIds);
+  }
+  const updatedSelf = publicMembers.find((m) => m.id === me.id) || { ...me, online: true };
+  res.json({
+    member: updatedSelf,
+    members: publicMembers,
+    channels: getVisibleChannels(me.id)
+  });
+});
+app.delete("/api/members/:id", requireAuth, (req, res) => {
+  const targetId = typeof req.params.id === "string" ? req.params.id.trim() : "";
+  if (!targetId || targetId.length > 128) {
+    res.status(400).json({ error: "Invalid member ID." });
+    return;
+  }
+  if (targetId === req.memberId) {
+    res.status(400).json({ error: "You cannot remove yourself from the household." });
+    return;
+  }
+  const memberIdx = state.members.findIndex((m) => m.id === targetId);
+  if (memberIdx === -1) {
+    res.status(404).json({ error: "Family member not found." });
+    return;
+  }
+  state.members.splice(memberIdx, 1);
+  const removedDmChannels = state.channels.filter(
+    (ch) => ch.type === "dm" && ch.participantIds.includes(targetId)
+  );
+  const removedDmIds = new Set(removedDmChannels.map((ch) => ch.id));
+  if (removedDmIds.size > 0) {
+    const remainingMessages = [];
+    for (const msg of state.messages) {
+      if (removedDmIds.has(msg.channelId)) {
+        if (msg.attachment) safeUnlinkUpload(msg.attachment.storedName);
+      } else {
+        remainingMessages.push(msg);
+      }
+    }
+    state.messages = remainingMessages;
+    state.channels = state.channels.filter((ch) => !removedDmIds.has(ch.id));
+  }
+  saveState(state);
+  for (const client of Array.from(activeClients)) {
+    if (client.memberId === targetId) {
+      try {
+        if (client.ws.readyState === 1) {
+          client.ws.send(
+            JSON.stringify({ type: "auth:error", message: "You were removed from this household." }),
+            () => {
+            }
+          );
+          client.ws.close(4003, "Removed from household");
+        }
+      } catch {
+      }
+      activeClients.delete(client);
+    }
+  }
+  removeMemberFromActiveCalls(targetId, true);
+  const publicMembers = getPublicMembers();
+  broadcastEvent({ type: "presence:update", members: publicMembers });
+  for (const dm of removedDmChannels) {
+    activeCalls.delete(dm.id);
+    broadcastEvent({ type: "channel:deleted", channelId: dm.id }, dm.participantIds);
+  }
+  if (removedDmChannels.length > 0) {
+    broadcastStorageUpdate();
+  }
+  res.json({
+    deleted: true,
+    memberId: targetId,
+    removedChannelIds: Array.from(removedDmIds),
+    members: publicMembers
+  });
 });
 app.post("/api/channels", requireAuth, (req, res) => {
   const memberId = req.memberId;
@@ -1172,6 +1603,19 @@ app.patch("/api/channels/:id", requireAuth, (req, res) => {
   if (typeof req.body?.description === "string") {
     channel.description = req.body.description.trim().slice(0, 140);
   }
+  if (req.body?.pinnedNoteText !== void 0) {
+    const rawNote = typeof req.body.pinnedNoteText === "string" ? req.body.pinnedNoteText.trim() : "";
+    if (!rawNote) {
+      channel.pinnedNote = null;
+    } else {
+      const editor = state.members.find((m) => m.id === req.memberId);
+      channel.pinnedNote = {
+        text: rawNote.slice(0, 600),
+        updatedBy: editor?.name || "Family",
+        updatedAt: Date.now()
+      };
+    }
+  }
   saveState(state);
   broadcastEvent(
     { type: "channel:updated", channel },
@@ -1205,11 +1649,12 @@ app.delete("/api/channels/:id", requireAuth, (req, res) => {
   state.messages = remainingMessages;
   state.channels.splice(idx, 1);
   saveState(state);
+  activeCalls.delete(channel.id);
   broadcastEvent(
     { type: "channel:deleted", channelId: channel.id },
     channel.type === "dm" ? channel.participantIds : void 0
   );
-  broadcastEvent({ type: "storage:updated", storage: computeStorageStats() });
+  broadcastStorageUpdate();
   res.json({ deleted: true, channelId: channel.id });
 });
 app.get("/api/channels/:id/messages", requireAuth, (req, res) => {
@@ -1241,6 +1686,7 @@ app.post("/api/channels/:id/messages", requireAuth, (req, res) => {
   const ttlRaw = req.body?.ttlSeconds !== void 0 ? Number(req.body.ttlSeconds) : channel.defaultTtlSeconds;
   const ttlSeconds = VALID_TTL_VALUES.includes(ttlRaw) ? ttlRaw : 0;
   const now = Date.now();
+  const replyTo = buildReplyRefForChannel(channel.id, req.body?.replyToId);
   const storedMsg = {
     id: crypto.randomUUID(),
     channelId: channel.id,
@@ -1249,6 +1695,8 @@ app.post("/api/channels/:id/messages", requireAuth, (req, res) => {
     senderTone: sender.tone,
     text,
     attachment: null,
+    replyTo,
+    reactions: {},
     createdAt: now,
     expiresAt: ttlSeconds > 0 ? now + ttlSeconds * 1e3 : null
   };
@@ -1258,7 +1706,7 @@ app.post("/api/channels/:id/messages", requireAuth, (req, res) => {
   const publicMsg = toPublicMessage(storedMsg);
   const recipients = channel.type === "dm" ? channel.participantIds : void 0;
   broadcastEvent({ type: "message:new", message: publicMsg, channel }, recipients);
-  broadcastEvent({ type: "storage:updated", storage: computeStorageStats() });
+  broadcastStorageUpdate();
   res.status(201).json({ message: publicMsg, channel });
 });
 app.post(
@@ -1267,7 +1715,7 @@ app.post(
   (req, res, next) => {
     upload.single("file")(req, res, (err) => {
       if (err) {
-        const msg = err instanceof multer.MulterError && err.code === "LIMIT_FILE_SIZE" ? "File exceeds the 25 MB home transfer limit." : "Upload failed. Please try another file.";
+        const msg = err instanceof multer.MulterError && err.code === "LIMIT_FILE_SIZE" ? "File exceeds the 500 MB home transfer limit." : "Upload failed. Please try another file.";
         res.status(400).json({ error: msg });
         return;
       }
@@ -1307,6 +1755,7 @@ app.post(
       isImage
     };
     const now = Date.now();
+    const replyTo = buildReplyRefForChannel(channel.id, req.body?.replyToId);
     const storedMsg = {
       id: crypto.randomUUID(),
       channelId: channel.id,
@@ -1315,6 +1764,8 @@ app.post(
       senderTone: sender.tone,
       text: caption,
       attachment,
+      replyTo,
+      reactions: {},
       createdAt: now,
       expiresAt: ttlSeconds > 0 ? now + ttlSeconds * 1e3 : null
     };
@@ -1324,8 +1775,224 @@ app.post(
     const publicMsg = toPublicMessage(storedMsg);
     const recipients = channel.type === "dm" ? channel.participantIds : void 0;
     broadcastEvent({ type: "message:new", message: publicMsg, channel }, recipients);
-    broadcastEvent({ type: "storage:updated", storage: computeStorageStats() });
+    broadcastStorageUpdate();
     res.status(201).json({ message: publicMsg, channel });
+  }
+);
+app.post(
+  "/api/channels/:id/upload-init",
+  requireAuth,
+  (req, res) => {
+    const channel = state.channels.find((c) => c.id === req.params.id);
+    if (!channel || !canAccessChannel(channel, req.memberId)) {
+      res.status(404).json({ error: "Conversation not found." });
+      return;
+    }
+    const totalBytes = Number(req.body?.totalBytes);
+    const totalChunks = Number(req.body?.totalChunks);
+    if (!Number.isFinite(totalBytes) || totalBytes <= 0 || totalBytes > MAX_HOME_UPLOAD_BYTES) {
+      res.status(400).json({ error: "File must be between 1 byte and 500 MB." });
+      return;
+    }
+    if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > MAX_UPLOAD_CHUNKS) {
+      res.status(400).json({ error: "Invalid chunk count for file transfer." });
+      return;
+    }
+    const originalName = sanitizeOriginalFilename(
+      typeof req.body?.originalName === "string" ? req.body.originalName : "file"
+    );
+    const mimeType = typeof req.body?.mimeType === "string" && req.body.mimeType.trim() ? req.body.mimeType.trim().slice(0, 120) : "application/octet-stream";
+    const text = typeof req.body?.text === "string" ? req.body.text.trim().slice(0, 2e3) : "";
+    const ttlRaw = req.body?.ttlSeconds !== void 0 ? Number(req.body.ttlSeconds) : channel.defaultTtlSeconds;
+    const ttlSeconds = VALID_TTL_VALUES.includes(ttlRaw) ? ttlRaw : 0;
+    const replyToId = typeof req.body?.replyToId === "string" && req.body.replyToId.trim() ? req.body.replyToId.trim() : null;
+    const uploadId = crypto.randomUUID();
+    const sessionDir = path.resolve(UPLOAD_CHUNKS_DIR, uploadId);
+    if (!sessionDir.startsWith(UPLOAD_CHUNKS_DIR + path.sep)) {
+      res.status(400).json({ error: "Invalid upload directory." });
+      return;
+    }
+    fs.mkdirSync(sessionDir, { recursive: true });
+    chunkUploadSessions.set(uploadId, {
+      uploadId,
+      channelId: channel.id,
+      memberId: req.memberId,
+      originalName,
+      mimeType,
+      totalBytes,
+      totalChunks,
+      receivedBytes: 0,
+      receivedChunks: /* @__PURE__ */ new Set(),
+      text,
+      ttlSeconds,
+      replyToId,
+      createdAt: Date.now()
+    });
+    res.status(201).json({
+      uploadId,
+      chunkSizeBytes: UPLOAD_CHUNK_TARGET_BYTES
+    });
+  }
+);
+app.post(
+  "/api/channels/:id/upload-chunk",
+  requireAuth,
+  (req, res, next) => {
+    chunkUpload.single("chunk")(req, res, (err) => {
+      if (err) {
+        res.status(400).json({ error: "Chunk upload failed or exceeded chunk limit." });
+        return;
+      }
+      next();
+    });
+  },
+  (req, res) => {
+    const uploadId = typeof req.body?.uploadId === "string" ? req.body.uploadId.trim() : "";
+    const chunkIndex = Number(req.body?.chunkIndex);
+    const file = req.file;
+    const session = chunkUploadSessions.get(uploadId);
+    if (!session || session.memberId !== req.memberId || session.channelId !== req.params.id) {
+      res.status(404).json({ error: "Upload session not found or expired." });
+      return;
+    }
+    if (!file || !file.buffer || file.buffer.length === 0) {
+      res.status(400).json({ error: "Missing file chunk payload." });
+      return;
+    }
+    if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= session.totalChunks) {
+      res.status(400).json({ error: "Invalid chunk index." });
+      return;
+    }
+    const sessionDir = path.resolve(UPLOAD_CHUNKS_DIR, session.uploadId);
+    const chunkPath = path.resolve(sessionDir, `chunk-${chunkIndex}.part`);
+    if (!sessionDir.startsWith(UPLOAD_CHUNKS_DIR + path.sep) || !chunkPath.startsWith(sessionDir + path.sep)) {
+      res.status(400).json({ error: "Invalid chunk path." });
+      return;
+    }
+    if (!session.receivedChunks.has(chunkIndex)) {
+      if (session.receivedBytes + file.buffer.length > MAX_HOME_UPLOAD_BYTES + 1024 * 1024) {
+        chunkUploadSessions.delete(session.uploadId);
+        cleanupChunkSessionDir(session.uploadId);
+        res.status(400).json({ error: "File exceeds the 500 MB home transfer limit." });
+        return;
+      }
+      session.receivedBytes += file.buffer.length;
+    }
+    try {
+      fs.writeFileSync(chunkPath, file.buffer);
+      session.receivedChunks.add(chunkIndex);
+      res.json({
+        received: true,
+        chunkIndex,
+        receivedCount: session.receivedChunks.size
+      });
+    } catch (err) {
+      console.error("Failed writing upload chunk:", err);
+      res.status(500).json({ error: "Could not save uploaded file chunk." });
+    }
+  }
+);
+app.post(
+  "/api/channels/:id/upload-complete",
+  requireAuth,
+  async (req, res) => {
+    const uploadId = typeof req.body?.uploadId === "string" ? req.body.uploadId.trim() : "";
+    const session = chunkUploadSessions.get(uploadId);
+    if (!session || session.memberId !== req.memberId || session.channelId !== req.params.id) {
+      res.status(404).json({ error: "Upload session not found or expired." });
+      return;
+    }
+    const channel = state.channels.find((c) => c.id === session.channelId);
+    const sender = state.members.find((m) => m.id === session.memberId);
+    if (!channel || !sender || !canAccessChannel(channel, sender.id)) {
+      chunkUploadSessions.delete(uploadId);
+      cleanupChunkSessionDir(uploadId);
+      res.status(404).json({ error: "Conversation not found." });
+      return;
+    }
+    if (session.receivedChunks.size !== session.totalChunks) {
+      res.status(400).json({
+        error: `Upload incomplete (${session.receivedChunks.size}/${session.totalChunks} chunks received).`
+      });
+      return;
+    }
+    const sessionDir = path.resolve(UPLOAD_CHUNKS_DIR, session.uploadId);
+    const ext = path.extname(session.originalName || "").toLowerCase().replace(/[^a-z0-9.]/g, "");
+    const safeExt = ext.length > 0 && ext.length <= 10 ? ext : ".bin";
+    const storedName = `${crypto.randomUUID()}${safeExt}`;
+    const destPath = path.resolve(UPLOADS_DIR, storedName);
+    if (!sessionDir.startsWith(UPLOAD_CHUNKS_DIR + path.sep) || !destPath.startsWith(UPLOADS_DIR + path.sep)) {
+      chunkUploadSessions.delete(uploadId);
+      cleanupChunkSessionDir(uploadId);
+      res.status(400).json({ error: "Invalid destination path." });
+      return;
+    }
+    try {
+      const writeStream = fs.createWriteStream(destPath);
+      let finalSize = 0;
+      for (let i = 0; i < session.totalChunks; i += 1) {
+        const chunkPath = path.resolve(sessionDir, `chunk-${i}.part`);
+        if (!chunkPath.startsWith(sessionDir + path.sep) || !fs.existsSync(chunkPath)) {
+          throw new Error(`Missing chunk ${i}`);
+        }
+        const stat = fs.statSync(chunkPath);
+        finalSize += stat.size;
+        if (finalSize > MAX_HOME_UPLOAD_BYTES) {
+          throw new Error("File exceeds 500 MB limit.");
+        }
+        await new Promise((resolve, reject) => {
+          const readStream = fs.createReadStream(chunkPath);
+          readStream.on("error", reject);
+          readStream.on("end", () => resolve());
+          readStream.pipe(writeStream, { end: false });
+        });
+      }
+      await new Promise((resolve, reject) => {
+        writeStream.on("error", reject);
+        writeStream.on("finish", () => resolve());
+        writeStream.end();
+      });
+      chunkUploadSessions.delete(uploadId);
+      cleanupChunkSessionDir(uploadId);
+      const isImage = SAFE_IMAGE_MIMES.has(session.mimeType.toLowerCase());
+      const attachment = {
+        id: crypto.randomUUID(),
+        storedName,
+        originalName: session.originalName,
+        mimeType: session.mimeType,
+        sizeBytes: finalSize,
+        isImage
+      };
+      const now = Date.now();
+      const replyTo = buildReplyRefForChannel(channel.id, session.replyToId);
+      const storedMsg = {
+        id: crypto.randomUUID(),
+        channelId: channel.id,
+        senderId: sender.id,
+        senderName: sender.name,
+        senderTone: sender.tone,
+        text: session.text,
+        attachment,
+        replyTo,
+        reactions: {},
+        createdAt: now,
+        expiresAt: session.ttlSeconds > 0 ? now + session.ttlSeconds * 1e3 : null
+      };
+      state.messages.push(storedMsg);
+      refreshChannelPreview(channel);
+      saveState(state);
+      const publicMsg = toPublicMessage(storedMsg);
+      const recipients = channel.type === "dm" ? channel.participantIds : void 0;
+      broadcastEvent({ type: "message:new", message: publicMsg, channel }, recipients);
+      broadcastStorageUpdate();
+      res.status(201).json({ message: publicMsg, channel });
+    } catch (err) {
+      safeUnlinkUpload(storedName);
+      chunkUploadSessions.delete(uploadId);
+      cleanupChunkSessionDir(uploadId);
+      console.error("Failed assembling chunked upload:", err);
+      res.status(500).json({ error: "Could not finalize large file upload." });
+    }
   }
 );
 app.patch("/api/messages/:id", requireAuth, (req, res) => {
@@ -1382,16 +2049,88 @@ app.delete("/api/messages/:id", requireAuth, (req, res) => {
   const recipients = channel.type === "dm" ? channel.participantIds : void 0;
   broadcastEvent({ type: "message:deleted", messageId: msg.id, channelId: channel.id }, recipients);
   broadcastEvent({ type: "channel:updated", channel }, recipients);
-  broadcastEvent({ type: "storage:updated", storage: computeStorageStats() });
+  broadcastStorageUpdate();
   res.json({ deleted: true, messageId: msg.id });
+});
+app.post("/api/messages/:id/reactions", requireAuth, (req, res) => {
+  const msg = state.messages.find((m) => m.id === req.params.id);
+  if (!msg) {
+    res.status(404).json({ error: "Message not found." });
+    return;
+  }
+  const channel = state.channels.find((c) => c.id === msg.channelId);
+  if (!channel || !canAccessChannel(channel, req.memberId)) {
+    res.status(403).json({ error: "Access denied." });
+    return;
+  }
+  const emoji = typeof req.body?.emoji === "string" ? req.body.emoji.trim() : "";
+  if (!QUICK_REACTION_EMOJIS.includes(emoji)) {
+    res.status(400).json({ error: "Unsupported reaction emoji." });
+    return;
+  }
+  const nextReactions = { ...msg.reactions || {} };
+  const currentList = Array.isArray(nextReactions[emoji]) ? [...nextReactions[emoji]] : [];
+  const existingIdx = currentList.indexOf(req.memberId);
+  if (existingIdx >= 0) {
+    currentList.splice(existingIdx, 1);
+  } else {
+    currentList.push(req.memberId);
+  }
+  if (currentList.length === 0) {
+    delete nextReactions[emoji];
+  } else {
+    nextReactions[emoji] = currentList;
+  }
+  msg.reactions = nextReactions;
+  saveState(state);
+  const publicMsg = toPublicMessage(msg);
+  const recipients = channel.type === "dm" ? channel.participantIds : void 0;
+  broadcastEvent({ type: "message:updated", message: publicMsg, channel }, recipients);
+  res.json({ message: publicMsg, channel });
+});
+app.get("/api/messages/search", requireAuth, (req, res) => {
+  purgeExpiredMessages();
+  const qRaw = typeof req.query.q === "string" ? req.query.q.trim() : "";
+  if (!qRaw || qRaw.length > 120) {
+    res.json({ results: [] });
+    return;
+  }
+  const needle = qRaw.toLowerCase();
+  const filterChannelId = typeof req.query.channelId === "string" && req.query.channelId.trim() ? req.query.channelId.trim() : null;
+  const accessibleChannels = new Map(
+    getVisibleChannels(req.memberId).map((ch) => [ch.id, ch])
+  );
+  const hits = [];
+  for (let i = state.messages.length - 1; i >= 0; i--) {
+    const msg = state.messages[i];
+    if (filterChannelId && msg.channelId !== filterChannelId) continue;
+    const ch = accessibleChannels.get(msg.channelId);
+    if (!ch) continue;
+    const textMatch = msg.text.toLowerCase().includes(needle);
+    const fileMatch = Boolean(msg.attachment?.originalName.toLowerCase().includes(needle));
+    const senderMatch = msg.senderName.toLowerCase().includes(needle);
+    if (!textMatch && !fileMatch && !senderMatch) continue;
+    hits.push({
+      messageId: msg.id,
+      channelId: ch.id,
+      channelName: ch.name,
+      senderName: msg.senderName,
+      senderTone: msg.senderTone,
+      text: msg.text,
+      attachmentName: msg.attachment?.originalName || null,
+      createdAt: msg.createdAt
+    });
+    if (hits.length >= 60) break;
+  }
+  res.json({ results: hits });
 });
 app.get("/api/files/:id", (req, res) => {
   const fileId = req.params.id;
   const authHeader = req.headers.authorization || "";
-  const bearerValid = authHeader.startsWith("Bearer ") ? verifySessionToken(authHeader.slice(7).trim()) !== null : false;
+  const bearerPayload = authHeader.startsWith("Bearer ") ? verifySessionToken(authHeader.slice(7).trim()) : null;
   const ft = typeof req.query.ft === "string" ? req.query.ft : void 0;
   const fileTokenValid = verifyFileToken(fileId, ft);
-  if (!bearerValid && !fileTokenValid) {
+  if (!bearerPayload && !fileTokenValid) {
     res.status(401).json({ error: "Unauthorized file request." });
     return;
   }
@@ -1399,6 +2138,13 @@ app.get("/api/files/:id", (req, res) => {
   if (!msg || !msg.attachment) {
     res.status(404).json({ error: "File not found or expired." });
     return;
+  }
+  if (bearerPayload && !fileTokenValid) {
+    const ch = state.channels.find((c) => c.id === msg.channelId);
+    if (!ch || !canAccessChannel(ch, bearerPayload.memberId)) {
+      res.status(403).json({ error: "Access denied." });
+      return;
+    }
   }
   if (msg.expiresAt !== null && msg.expiresAt <= Date.now()) {
     purgeExpiredMessages();
@@ -1452,9 +2198,9 @@ app.get("/api/gallery", requireAuth, (req, res) => {
   items.sort((a, b) => b.createdAt - a.createdAt);
   res.json({ items });
 });
-app.get("/api/storage", requireAuth, (_req, res) => {
+app.get("/api/storage", requireAuth, (req, res) => {
   purgeExpiredMessages();
-  res.json({ storage: computeStorageStats() });
+  res.json({ storage: computeStorageStats(req.memberId) });
 });
 app.post("/api/storage/cleanup", requireAuth, (req, res) => {
   const action = req.body?.action;
@@ -1463,7 +2209,7 @@ app.post("/api/storage/cleanup", requireAuth, (req, res) => {
     res.json({
       removedCount: result.removedCount,
       freedBytes: result.freedBytes,
-      storage: computeStorageStats()
+      storage: computeStorageStats(req.memberId)
     });
     return;
   }
@@ -1474,15 +2220,22 @@ app.post("/api/storage/cleanup", requireAuth, (req, res) => {
       return;
     }
     const cutoff = Date.now() - days * 24 * 60 * 60 * 1e3;
+    const accessibleChannelIds = new Set(
+      getVisibleChannels(req.memberId).map((ch) => ch.id)
+    );
     const removedIds = [];
     const affectedChannels = /* @__PURE__ */ new Set();
+    const removedByChannel = /* @__PURE__ */ new Map();
     let freedBytes = 0;
     state.messages = state.messages.filter((msg) => {
-      if (msg.attachment && msg.createdAt < cutoff) {
+      if (msg.attachment && msg.createdAt < cutoff && accessibleChannelIds.has(msg.channelId)) {
         freedBytes += msg.attachment.sizeBytes;
         safeUnlinkUpload(msg.attachment.storedName);
         removedIds.push(msg.id);
         affectedChannels.add(msg.channelId);
+        const list = removedByChannel.get(msg.channelId) || [];
+        list.push(msg.id);
+        removedByChannel.set(msg.channelId, list);
         return false;
       }
       return true;
@@ -1493,14 +2246,10 @@ app.post("/api/storage/cleanup", requireAuth, (req, res) => {
     }
     saveState(state);
     if (removedIds.length > 0) {
-      broadcastEvent({
-        type: "messages:expired",
-        messageIds: removedIds,
-        channelIds: Array.from(affectedChannels)
-      });
+      broadcastExpiredMessagesScoped(removedByChannel);
     }
-    const storage = computeStorageStats();
-    broadcastEvent({ type: "storage:updated", storage });
+    const storage = computeStorageStats(req.memberId);
+    broadcastStorageUpdate();
     res.json({ removedCount: removedIds.length, freedBytes, storage });
     return;
   }
@@ -1525,19 +2274,211 @@ app.post("/api/storage/cleanup", requireAuth, (req, res) => {
     refreshChannelPreview(ch);
     saveState(state);
     if (removedIds.length > 0) {
-      broadcastEvent({
-        type: "messages:expired",
-        messageIds: removedIds,
-        channelIds: [channelId]
-      });
+      broadcastEvent(
+        {
+          type: "messages:expired",
+          messageIds: removedIds,
+          channelIds: [channelId]
+        },
+        ch.type === "dm" ? ch.participantIds : void 0
+      );
     }
-    const storage = computeStorageStats();
-    broadcastEvent({ type: "storage:updated", storage });
+    const storage = computeStorageStats(req.memberId);
+    broadcastStorageUpdate();
     res.json({ removedCount: removedIds.length, freedBytes, storage });
     return;
   }
   res.status(400).json({ error: "Unknown cleanup action." });
 });
+app.post("/api/vault/backup-ticket", requireAuth, (_req, res) => {
+  const ft = signFileToken("vault-backup");
+  res.json({
+    downloadPath: `/api/vault/backup?ft=${encodeURIComponent(ft)}`
+  });
+});
+app.get("/api/vault/backup", (req, res) => {
+  const authHeader = req.headers.authorization || "";
+  const bearerValid = authHeader.startsWith("Bearer ") ? verifySessionToken(authHeader.slice(7).trim()) !== null : false;
+  const ft = typeof req.query.ft === "string" ? req.query.ft : void 0;
+  const ticketValid = verifyFileToken("vault-backup", ft);
+  if (!bearerValid && !ticketValid) {
+    res.status(401).json({ error: "Unauthorized backup download." });
+    return;
+  }
+  try {
+    purgeExpiredMessages();
+    const stateSnapshot = {
+      ...state,
+      // Never embed the live session signing secret inside portable backup archives
+      sessionSecret: void 0
+    };
+    const entries = [];
+    let includedFiles = 0;
+    if (fs.existsSync(UPLOADS_DIR)) {
+      const files = fs.readdirSync(UPLOADS_DIR);
+      for (const fileName2 of files) {
+        if (!fileName2 || fileName2.includes("/") || fileName2.includes("\\") || fileName2.includes("..")) {
+          continue;
+        }
+        const fullPath = path.resolve(UPLOADS_DIR, fileName2);
+        if (!fullPath.startsWith(UPLOADS_DIR + path.sep)) continue;
+        try {
+          const stat = fs.statSync(fullPath);
+          if (!stat.isFile()) continue;
+          entries.push({
+            name: `uploads/${fileName2}`,
+            data: fs.readFileSync(fullPath)
+          });
+          includedFiles++;
+        } catch {
+        }
+      }
+    }
+    const manifest = {
+      format: "howl-vault-backup-v1",
+      createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+      householdName: state.householdName,
+      memberCount: state.members.length,
+      channelCount: state.channels.length,
+      messageCount: state.messages.length,
+      fileCount: includedFiles
+    };
+    entries.unshift(
+      { name: "manifest.json", data: Buffer.from(JSON.stringify(manifest, null, 2), "utf-8") },
+      { name: "howl-state.json", data: Buffer.from(JSON.stringify(stateSnapshot, null, 2), "utf-8") }
+    );
+    const zipBuf = createZipBuffer(entries);
+    const stamp = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+    const fileName = `Howl-Vault-Backup-${stamp}.zip`;
+    res.setHeader("Content-Type", "application/zip");
+    res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
+    res.setHeader("Content-Length", String(zipBuf.length));
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.send(zipBuf);
+  } catch (err) {
+    console.error("Failed to generate vault backup ZIP:", err);
+    res.status(500).json({ error: "Could not package vault backup." });
+  }
+});
+app.post(
+  "/api/vault/restore",
+  requireAuth,
+  (req, res, next) => {
+    restoreUpload.single("file")(req, res, (err) => {
+      if (err) {
+        const msg = err instanceof multer.MulterError && err.code === "LIMIT_FILE_SIZE" ? "Backup file exceeds the 260 MB restore limit." : "Could not read uploaded backup file.";
+        res.status(400).json({ error: msg });
+        return;
+      }
+      next();
+    });
+  },
+  (req, res) => {
+    const file = req.file;
+    if (!file || !file.buffer || file.buffer.length < 22) {
+      res.status(400).json({ error: "Select a valid Howl Vault Backup (.zip) file." });
+      return;
+    }
+    try {
+      const entries = parseZipBuffer(file.buffer);
+      const stateEntry = entries.find(
+        (e) => e.name === "howl-state.json" || e.name.endsWith("/howl-state.json")
+      );
+      if (!stateEntry) {
+        res.status(400).json({ error: "Backup archive is missing howl-state.json." });
+        return;
+      }
+      const parsed = JSON.parse(stateEntry.data.toString("utf-8"));
+      if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.members) || !Array.isArray(parsed.channels) || !Array.isArray(parsed.messages)) {
+        res.status(400).json({ error: "Backup state file is invalid or incompatible." });
+        return;
+      }
+      const callerBefore = state.members.find((m) => m.id === req.memberId);
+      const uploadEntries = entries.filter((e) => e.name.startsWith("uploads/") && !e.name.endsWith("/"));
+      const restoredFileNames = /* @__PURE__ */ new Set();
+      if (fs.existsSync(UPLOADS_DIR)) {
+        for (const existing of fs.readdirSync(UPLOADS_DIR)) {
+          safeUnlinkUpload(existing);
+        }
+      } else {
+        fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+      }
+      for (const entry of uploadEntries) {
+        const baseName = path.basename(entry.name);
+        if (!baseName || baseName === "." || baseName === ".." || baseName.includes("/") || baseName.includes("\\")) {
+          continue;
+        }
+        const targetPath = path.resolve(UPLOADS_DIR, baseName);
+        if (!targetPath.startsWith(UPLOADS_DIR + path.sep)) {
+          throw new Error("Unsafe upload path inside backup archive.");
+        }
+        fs.writeFileSync(targetPath, entry.data);
+        restoredFileNames.add(baseName);
+      }
+      const restoredMembers = parsed.members.filter((m) => Boolean(m && typeof m.id === "string" && typeof m.name === "string")).map((m) => ({
+        id: m.id,
+        name: m.name.trim().slice(0, 32) || "Family",
+        tone: VALID_TONES.includes(m.tone) ? m.tone : "pine",
+        joinedAt: typeof m.joinedAt === "number" ? m.joinedAt : Date.now(),
+        lastSeenAt: typeof m.lastSeenAt === "number" ? m.lastSeenAt : Date.now()
+      }));
+      let callerAfter = restoredMembers.find((m) => m.id === req.memberId);
+      if (!callerAfter && callerBefore) {
+        callerAfter = restoredMembers.find(
+          (m) => m.name.toLowerCase() === callerBefore.name.toLowerCase()
+        );
+      }
+      if (!callerAfter && callerBefore) {
+        callerAfter = { ...callerBefore, lastSeenAt: Date.now() };
+        restoredMembers.push(callerAfter);
+      }
+      const restoredChannels = parsed.channels.filter((c) => Boolean(c && typeof c.id === "string" && typeof c.name === "string")).map((c) => ({
+        ...c,
+        participantIds: Array.isArray(c.participantIds) ? c.participantIds : [],
+        pinnedNote: c.pinnedNote ?? null
+      }));
+      const restoredMessages = parsed.messages.filter((m) => Boolean(m && typeof m.id === "string" && typeof m.channelId === "string")).map((m) => ({
+        ...m,
+        text: typeof m.text === "string" ? m.text : "",
+        attachment: m.attachment || null,
+        replyTo: m.replyTo || null,
+        reactions: m.reactions && typeof m.reactions === "object" ? m.reactions : {}
+      }));
+      state.householdName = typeof parsed.householdName === "string" && parsed.householdName.trim() ? parsed.householdName.trim().slice(0, 48) : state.householdName;
+      if (typeof parsed.passcodeSalt === "string" && typeof parsed.passcodeHash === "string") {
+        state.passcodeSalt = parsed.passcodeSalt;
+        state.passcodeHash = parsed.passcodeHash;
+      }
+      state.sessionSecret = activeSessionSecret;
+      state.members = restoredMembers;
+      state.channels = restoredChannels.length > 0 ? restoredChannels : createInitialState().channels;
+      state.messages = restoredMessages;
+      if (typeof parsed.githubRepo === "string") {
+        state.githubRepo = parsed.githubRepo;
+      }
+      saveState(state);
+      const finalCallerId = callerAfter?.id || req.memberId;
+      const freshToken = signSessionToken(finalCallerId);
+      const publicMembers = getPublicMembers();
+      const publicSelf = publicMembers.find((m) => m.id === finalCallerId) || (callerAfter ? { ...callerAfter, online: true } : null);
+      broadcastEvent({ type: "state:restored" });
+      broadcastEvent({ type: "presence:update", members: publicMembers });
+      broadcastStorageUpdate();
+      res.json({
+        restored: true,
+        token: freshToken,
+        member: publicSelf,
+        householdName: state.householdName,
+        messageCount: state.messages.length,
+        fileCount: restoredFileNames.size
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to restore vault backup.";
+      res.status(400).json({ error: msg });
+    }
+  }
+);
 app.get("/api/install/ca-cert", (_req, res) => {
   if (!SERVER_HTTPS_ENABLED || !hasLocalCaCert()) {
     res.status(404).json({ error: "Local root CA certificate is not configured on this host." });
@@ -2005,6 +2946,8 @@ app.use(
   }
 );
 var server = LOCAL_HTTPS_CREDS ? https.createServer(LOCAL_HTTPS_CREDS, app) : http.createServer(app);
+server.requestTimeout = 0;
+server.headersTimeout = 12e4;
 var wss = new WebSocketServer({ noServer: true });
 server.on("error", (err) => {
   console.error("Howl HTTP/HTTPS server error:", err);
@@ -2112,6 +3055,14 @@ wss.on("connection", (ws) => {
         }
         ws.send(JSON.stringify({ type: "auth:ok", memberId: payload.memberId }), () => {
         });
+        ws.send(
+          JSON.stringify({
+            type: "call:state",
+            calls: getVisibleCalls(payload.memberId)
+          }),
+          () => {
+          }
+        );
         broadcastEvent({ type: "presence:update", members: getPublicMembers() });
         return;
       }
@@ -2133,6 +3084,144 @@ wss.on("connection", (ws) => {
           },
           recipients
         );
+        return;
+      }
+      if (data.type === "call:start" || data.type === "call:join") {
+        const channelId = typeof data.channelId === "string" ? data.channelId : "";
+        const mode = data.mode === "video" ? "video" : "audio";
+        const muted = Boolean(data.muted);
+        const cameraOff = data.cameraOff !== void 0 ? Boolean(data.cameraOff) : mode !== "video";
+        const channel = state.channels.find((c) => c.id === channelId);
+        const member = state.members.find((m) => m.id === conn.memberId);
+        if (!channel || !member || !canAccessChannel(channel, conn.memberId)) return;
+        let call = activeCalls.get(channel.id);
+        const now = Date.now();
+        if (!call) {
+          call = {
+            channelId: channel.id,
+            channelName: channel.name,
+            channelType: channel.type,
+            mode,
+            startedById: member.id,
+            startedByName: member.name,
+            startedAt: now,
+            participants: []
+          };
+        } else if (mode === "video" && call.mode === "audio") {
+          call.mode = "video";
+        }
+        const existingIdx = call.participants.findIndex((p) => p.memberId === member.id);
+        if (existingIdx >= 0) {
+          call.participants[existingIdx] = {
+            ...call.participants[existingIdx],
+            memberName: member.name,
+            memberTone: member.tone,
+            muted,
+            cameraOff
+          };
+        } else {
+          if (call.participants.length >= MAX_CALL_PARTICIPANTS) {
+            return;
+          }
+          const participant = {
+            memberId: member.id,
+            memberName: member.name,
+            memberTone: member.tone,
+            joinedAt: now,
+            muted,
+            cameraOff,
+            screenSharing: false
+          };
+          call.participants.push(participant);
+        }
+        activeCalls.set(channel.id, call);
+        broadcastCallUpdate(channel, call);
+        return;
+      }
+      if (data.type === "call:media") {
+        const channelId = typeof data.channelId === "string" ? data.channelId : "";
+        const channel = state.channels.find((c) => c.id === channelId);
+        const call = activeCalls.get(channelId);
+        if (!channel || !call || !canAccessChannel(channel, conn.memberId)) return;
+        const p = call.participants.find((item) => item.memberId === conn.memberId);
+        if (!p) return;
+        if (typeof data.muted === "boolean") p.muted = data.muted;
+        if (typeof data.cameraOff === "boolean") p.cameraOff = data.cameraOff;
+        if (typeof data.screenSharing === "boolean") p.screenSharing = data.screenSharing;
+        if (!p.cameraOff || p.screenSharing) {
+          call.mode = "video";
+        }
+        activeCalls.set(channelId, call);
+        broadcastCallUpdate(channel, call);
+        return;
+      }
+      if (data.type === "call:leave") {
+        const channelId = typeof data.channelId === "string" ? data.channelId : "";
+        const channel = state.channels.find((c) => c.id === channelId);
+        const call = activeCalls.get(channelId);
+        if (!channel || !call || !canAccessChannel(channel, conn.memberId)) return;
+        call.participants = call.participants.filter((p) => p.memberId !== conn.memberId);
+        if (call.participants.length === 0) {
+          activeCalls.delete(channelId);
+          broadcastCallUpdate(channel, null);
+        } else {
+          activeCalls.set(channelId, call);
+          broadcastCallUpdate(channel, call);
+        }
+        return;
+      }
+      if (data.type === "call:decline") {
+        const channelId = typeof data.channelId === "string" ? data.channelId : "";
+        const channel = state.channels.find((c) => c.id === channelId);
+        const member = state.members.find((m) => m.id === conn.memberId);
+        if (!channel || !member || !canAccessChannel(channel, conn.memberId)) return;
+        const recipients = channel.type === "dm" ? channel.participantIds : void 0;
+        broadcastEvent(
+          {
+            type: "call:declined",
+            channelId: channel.id,
+            memberId: member.id,
+            memberName: member.name
+          },
+          recipients
+        );
+        const call = activeCalls.get(channelId);
+        if (channel.type === "dm" && call && call.participants.length <= 1) {
+          activeCalls.delete(channelId);
+          broadcastCallUpdate(channel, null);
+        }
+        return;
+      }
+      if (data.type === "call:signal") {
+        const channelId = typeof data.channelId === "string" ? data.channelId : "";
+        const toMemberId = typeof data.toMemberId === "string" ? data.toMemberId : "";
+        const kind = data.kind;
+        const allowedKinds = ["offer", "answer", "ice", "renegotiate"];
+        if (!channelId || !toMemberId || !allowedKinds.includes(kind) || !data.data) return;
+        if (toMemberId === conn.memberId) return;
+        const channel = state.channels.find((c) => c.id === channelId);
+        if (!channel || !canAccessChannel(channel, conn.memberId) || !canAccessChannel(channel, toMemberId)) {
+          return;
+        }
+        const call = activeCalls.get(channelId);
+        if (!call || !call.participants.some((p) => p.memberId === conn.memberId) || !call.participants.some((p) => p.memberId === toMemberId)) {
+          return;
+        }
+        broadcastEvent(
+          {
+            type: "call:signal",
+            signal: {
+              id: crypto.randomUUID(),
+              channelId,
+              fromMemberId: conn.memberId,
+              toMemberId,
+              kind,
+              data: data.data,
+              createdAt: Date.now()
+            }
+          },
+          [toMemberId]
+        );
       }
     } catch {
     }
@@ -2146,6 +3235,7 @@ wss.on("connection", (ws) => {
       if (member) {
         member.lastSeenAt = Date.now();
       }
+      removeMemberFromActiveCalls(hadMember);
       broadcastEvent({ type: "presence:update", members: getPublicMembers() });
     }
   });
@@ -2158,6 +3248,53 @@ if (!globalThis.__howlProcessGuardsAttached) {
   process.on("unhandledRejection", (reason) => {
     console.error("Howl unhandled rejection (recovered):", reason);
   });
+}
+var LAN_DISCOVERY_PORT = 41234;
+function startLanDiscoveryResponder(scheme, port) {
+  if (process.env.K_SERVICE) return;
+  try {
+    const udp = dgram.createSocket({ type: "udp4", reuseAddr: true });
+    const buildAnnouncement = () => {
+      const localUrls = getLocalLanUrls();
+      return Buffer.from(
+        JSON.stringify({
+          type: "howl-server",
+          householdName: state.householdName || "Our Home",
+          protocol: scheme,
+          port,
+          localUrls,
+          url: localUrls[0] || `${scheme}://localhost:${port}`
+        }),
+        "utf-8"
+      );
+    };
+    udp.on("error", (err) => {
+      console.warn("Howl LAN discovery UDP socket warning (non-fatal):", err.message);
+      try {
+        udp.close();
+      } catch {
+      }
+    });
+    udp.on("message", (msg, rinfo) => {
+      const text = msg.toString("utf-8").trim();
+      if (text !== "HOWL_DISCOVER" && text !== "HOWL_PING") return;
+      try {
+        const reply = buildAnnouncement();
+        udp.send(reply, 0, reply.length, rinfo.port, rinfo.address, () => {
+        });
+      } catch {
+      }
+    });
+    udp.bind(LAN_DISCOVERY_PORT, "0.0.0.0", () => {
+      try {
+        udp.setBroadcast(true);
+      } catch {
+      }
+      console.log(`Howl LAN discovery listening on UDP port ${LAN_DISCOVERY_PORT}`);
+    });
+  } catch (err) {
+    console.warn("Could not start Howl LAN discovery responder (non-fatal):", err);
+  }
 }
 async function startServer() {
   if (!IS_PROD) {
@@ -2183,6 +3320,7 @@ async function startServer() {
     server.listen(PORT, "0.0.0.0", () => {
       const scheme = SERVER_HTTPS_ENABLED ? "https" : "http";
       const lanUrls = getLocalLanUrls();
+      startLanDiscoveryResponder(scheme, PORT);
       console.log(
         `Howl home server listening on ${scheme}://0.0.0.0:${PORT} (LAN_ONLY_MODE=${LAN_ONLY_MODE}, HTTPS=${SERVER_HTTPS_ENABLED})`
       );

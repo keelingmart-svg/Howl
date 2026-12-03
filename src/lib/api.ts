@@ -5,13 +5,21 @@ import type {
   AvatarTone,
   Channel,
   ChatMessage,
+  DiscoveredServer,
   GalleryItem,
   InstallerPackageKind,
+  Member,
+  SearchMessageHit,
   SelfDestructSeconds,
   StandaloneInstallersInfo,
   StorageStats,
+  UploadProgressInfo,
 } from '../shared/types';
 import {normalizeServerBaseUrl, resolveServerUrl} from './serverEndpoint';
+
+const HOME_CHUNK_THRESHOLD_BYTES = 8 * 1024 * 1024; // Use 4 MB chunked transfer above 8 MB
+const HOME_CHUNK_SIZE_BYTES = 4 * 1024 * 1024;
+const HOME_MAX_UPLOAD_BYTES = 500 * 1024 * 1024;
 
 export const AVATAR_STYLES: Record<AvatarTone, {bg: string; text: string; label: string}> = {
   pine: {bg: 'bg-[#2D5A47]', text: 'text-[#FAF8F5]', label: 'Forest Pine'},
@@ -63,6 +71,46 @@ function ensureNativeHttpResolver(): void {
           error: 'Invalid response from native Android HTTP bridge.',
         });
       }
+    };
+  }
+}
+
+const pendingDiscoveryRequests = new Map<
+  string,
+  {resolve: (servers: DiscoveredServer[]) => void; timer: number}
+>();
+
+function ensureDiscoveryResolver(): void {
+  if (typeof window === 'undefined') return;
+  if (!window.__howlDiscoveryResolve) {
+    window.__howlDiscoveryResolve = (requestId: string, rawJson: string) => {
+      const pending = pendingDiscoveryRequests.get(requestId);
+      if (!pending) return;
+      pendingDiscoveryRequests.delete(requestId);
+      window.clearTimeout(pending.timer);
+      try {
+        const parsed = JSON.parse(rawJson);
+        if (Array.isArray(parsed)) {
+          pending.resolve(
+            parsed
+              .filter(
+                (item): item is DiscoveredServer =>
+                  Boolean(item && typeof item.url === 'string' && typeof item.householdName === 'string'),
+              )
+              .map((item) => ({
+                url: item.url,
+                householdName: item.householdName,
+                protocol: item.protocol === 'https' ? 'https' : 'http',
+                port: Number(item.port) || 3000,
+                discoveredVia: item.discoveredVia === 'subnet' ? 'subnet' : 'udp',
+              })),
+          );
+          return;
+        }
+      } catch {
+        // Fall through
+      }
+      pending.resolve([]);
     };
   }
 }
@@ -207,6 +255,8 @@ async function callNativeMultipartUpload(
   const textField = typeof form.get('text') === 'string' ? String(form.get('text')) : '';
   const ttlSeconds =
     typeof form.get('ttlSeconds') === 'string' ? String(form.get('ttlSeconds')) : '';
+  const replyToId =
+    typeof form.get('replyToId') === 'string' ? String(form.get('replyToId')) : '';
   const base64Data = await blobToBase64Payload(fileEntry);
 
   nativeReqSeq += 1;
@@ -236,6 +286,7 @@ async function callNativeMultipartUpload(
         base64Data,
         textField,
         ttlSeconds,
+        replyToId,
         timeoutMs,
       );
     } catch (err) {
@@ -412,8 +463,48 @@ export const api = {
     });
   },
 
+  changePasscode(
+    token: string,
+    payload: {currentPasscode: string; newPasscode: string; householdName?: string},
+  ): Promise<{token: string; householdName: string; signedOutCount: number}> {
+    return requestJson<{token: string; householdName: string; signedOutCount: number}>(
+      '/api/auth/passcode',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      token,
+    );
+  },
+
   getState(token: string): Promise<AppStateResponse> {
     return requestJson<AppStateResponse>('/api/state', {}, token);
+  },
+
+  updateProfile(
+    token: string,
+    payload: {name: string; tone: AvatarTone},
+  ): Promise<{member: Member; members: Member[]; channels: Channel[]}> {
+    return requestJson<{member: Member; members: Member[]; channels: Channel[]}>(
+      '/api/members/me',
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+      token,
+    );
+  },
+
+  removeMember(
+    token: string,
+    memberId: string,
+  ): Promise<{deleted: boolean; memberId: string; removedChannelIds: string[]; members: Member[]}> {
+    return requestJson<{
+      deleted: boolean;
+      memberId: string;
+      removedChannelIds: string[];
+      members: Member[];
+    }>(`/api/members/${encodeURIComponent(memberId)}`, {method: 'DELETE'}, token);
   },
 
   getMessages(token: string, channelId: string): Promise<{messages: ChatMessage[]}> {
@@ -429,36 +520,201 @@ export const api = {
     channelId: string,
     text: string,
     ttlSeconds: SelfDestructSeconds,
+    replyToId?: string | null,
   ): Promise<{message: ChatMessage; channel: Channel}> {
     return requestJson<{message: ChatMessage; channel: Channel}>(
       `/api/channels/${encodeURIComponent(channelId)}/messages`,
       {
         method: 'POST',
-        body: JSON.stringify({text, ttlSeconds}),
+        body: JSON.stringify({text, ttlSeconds, ...(replyToId ? {replyToId} : {})}),
       },
       token,
     );
   },
 
-  uploadFile(
+  async uploadFile(
     token: string,
     channelId: string,
     file: File,
     text: string,
     ttlSeconds: SelfDestructSeconds,
+    replyToId?: string | null,
+    onProgress?: (progress: UploadProgressInfo) => void,
   ): Promise<{message: ChatMessage; channel: Channel}> {
-    const form = new FormData();
-    form.append('file', file);
-    if (text.trim()) form.append('text', text.trim());
-    form.append('ttlSeconds', String(ttlSeconds));
-    return requestJson<{message: ChatMessage; channel: Channel}>(
-      `/api/channels/${encodeURIComponent(channelId)}/upload`,
+    if (file.size > HOME_MAX_UPLOAD_BYTES) {
+      throw new Error('File exceeds the 500 MB home transfer limit.');
+    }
+
+    const fileName = file.name || 'attachment';
+
+    // Fast single-shot path for files <= 8 MB
+    if (file.size <= HOME_CHUNK_THRESHOLD_BYTES) {
+      onProgress?.({
+        fileName,
+        loadedBytes: 0,
+        totalBytes: file.size,
+        percent: 10,
+        phase: 'uploading',
+      });
+      const form = new FormData();
+      form.append('file', file);
+      if (text.trim()) form.append('text', text.trim());
+      form.append('ttlSeconds', String(ttlSeconds));
+      if (replyToId) form.append('replyToId', replyToId);
+
+      // Use XHR on web/desktop for smooth single-shot progress bar when native bridge isn't needed
+      const targetUrl = resolveServerUrl(`/api/channels/${encodeURIComponent(channelId)}/upload`);
+      if (!shouldUseNativeAndroidHttp(targetUrl) && typeof XMLHttpRequest !== 'undefined') {
+        return new Promise<{message: ChatMessage; channel: Channel}>((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          xhr.open('POST', targetUrl, true);
+          xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+          xhr.upload.onprogress = (ev) => {
+            if (ev.lengthComputable && ev.total > 0) {
+              const pct = Math.min(98, Math.round((ev.loaded / ev.total) * 98));
+              onProgress?.({
+                fileName,
+                loadedBytes: ev.loaded,
+                totalBytes: ev.total,
+                percent: pct,
+                phase: 'uploading',
+              });
+            }
+          };
+          xhr.onload = () => {
+            try {
+              const parsed = JSON.parse(xhr.responseText || '{}') as {
+                message?: ChatMessage;
+                channel?: Channel;
+                error?: string;
+              };
+              if (xhr.status >= 200 && xhr.status < 300 && parsed.message && parsed.channel) {
+                onProgress?.({
+                  fileName,
+                  loadedBytes: file.size,
+                  totalBytes: file.size,
+                  percent: 100,
+                  phase: 'finalizing',
+                });
+                resolve({message: parsed.message, channel: parsed.channel});
+              } else {
+                reject(new Error(parsed.error || `Upload failed (${xhr.status})`));
+              }
+            } catch {
+              reject(new Error(`Upload failed (${xhr.status})`));
+            }
+          };
+          xhr.onerror = () => reject(new Error('Could not reach your Howl Home Server during upload.'));
+          xhr.send(form);
+        });
+      }
+
+      const res = await requestJson<{message: ChatMessage; channel: Channel}>(
+        `/api/channels/${encodeURIComponent(channelId)}/upload`,
+        {
+          method: 'POST',
+          body: form,
+        },
+        token,
+      );
+      onProgress?.({
+        fileName,
+        loadedBytes: file.size,
+        totalBytes: file.size,
+        percent: 100,
+        phase: 'finalizing',
+      });
+      return res;
+    }
+
+    // 4 MB chunked transfer for large files (> 8 MB up to 500 MB)
+    const totalChunks = Math.ceil(file.size / HOME_CHUNK_SIZE_BYTES);
+    onProgress?.({
+      fileName,
+      loadedBytes: 0,
+      totalBytes: file.size,
+      percent: 1,
+      phase: 'uploading',
+    });
+
+    const initRes = await requestJson<{uploadId: string; chunkSizeBytes: number}>(
+      `/api/channels/${encodeURIComponent(channelId)}/upload-init`,
       {
         method: 'POST',
-        body: form,
+        body: JSON.stringify({
+          originalName: fileName,
+          mimeType: file.type || 'application/octet-stream',
+          totalBytes: file.size,
+          totalChunks,
+          text: text.trim(),
+          ttlSeconds,
+          ...(replyToId ? {replyToId} : {}),
+        }),
       },
       token,
     );
+
+    const chunkEndpoint = resolveServerUrl(
+      `/api/channels/${encodeURIComponent(channelId)}/upload-chunk`,
+    );
+
+    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
+      const start = chunkIndex * HOME_CHUNK_SIZE_BYTES;
+      const end = Math.min(start + HOME_CHUNK_SIZE_BYTES, file.size);
+      const blobSlice = file.slice(start, end);
+
+      const chunkForm = new FormData();
+      chunkForm.append('uploadId', initRes.uploadId);
+      chunkForm.append('chunkIndex', String(chunkIndex));
+      chunkForm.append('chunk', blobSlice, `chunk-${chunkIndex}.part`);
+
+      const res = await fetch(chunkEndpoint, {
+        method: 'POST',
+        headers: {Authorization: `Bearer ${token}`},
+        body: chunkForm,
+      });
+
+      if (!res.ok) {
+        const errJson = (await res.json().catch(() => null)) as {error?: string} | null;
+        throw new Error(errJson?.error || `Chunk ${chunkIndex + 1}/${totalChunks} upload failed.`);
+      }
+
+      const pct = Math.min(96, Math.max(2, Math.round((end / file.size) * 95)));
+      onProgress?.({
+        fileName,
+        loadedBytes: end,
+        totalBytes: file.size,
+        percent: pct,
+        phase: 'uploading',
+      });
+    }
+
+    onProgress?.({
+      fileName,
+      loadedBytes: file.size,
+      totalBytes: file.size,
+      percent: 98,
+      phase: 'finalizing',
+    });
+
+    const completeRes = await requestJson<{message: ChatMessage; channel: Channel}>(
+      `/api/channels/${encodeURIComponent(channelId)}/upload-complete`,
+      {
+        method: 'POST',
+        body: JSON.stringify({uploadId: initRes.uploadId}),
+      },
+      token,
+    );
+
+    onProgress?.({
+      fileName,
+      loadedBytes: file.size,
+      totalBytes: file.size,
+      percent: 100,
+      phase: 'finalizing',
+    });
+
+    return completeRes;
   },
 
   editMessage(
@@ -480,6 +736,35 @@ export const api = {
     return requestJson<{deleted: boolean}>(
       `/api/messages/${encodeURIComponent(messageId)}`,
       {method: 'DELETE'},
+      token,
+    );
+  },
+
+  toggleReaction(
+    token: string,
+    messageId: string,
+    emoji: string,
+  ): Promise<{message: ChatMessage; channel: Channel}> {
+    return requestJson<{message: ChatMessage; channel: Channel}>(
+      `/api/messages/${encodeURIComponent(messageId)}/reactions`,
+      {
+        method: 'POST',
+        body: JSON.stringify({emoji}),
+      },
+      token,
+    );
+  },
+
+  searchMessages(
+    token: string,
+    q: string,
+    channelId?: string | null,
+  ): Promise<{results: SearchMessageHit[]}> {
+    const params = new URLSearchParams({q: q.trim()});
+    if (channelId) params.set('channelId', channelId);
+    return requestJson<{results: SearchMessageHit[]}>(
+      `/api/messages/search?${params.toString()}`,
+      {},
       token,
     );
   },
@@ -512,7 +797,11 @@ export const api = {
   updateChannel(
     token: string,
     channelId: string,
-    payload: {defaultTtlSeconds?: SelfDestructSeconds; description?: string},
+    payload: {
+      defaultTtlSeconds?: SelfDestructSeconds;
+      description?: string;
+      pinnedNoteText?: string | null;
+    },
   ): Promise<{channel: Channel}> {
     return requestJson<{channel: Channel}>(
       `/api/channels/${encodeURIComponent(channelId)}`,
@@ -555,6 +844,70 @@ export const api = {
       },
       token,
     );
+  },
+
+  getVaultBackupTicket(token: string): Promise<{downloadPath: string}> {
+    return requestJson<{downloadPath: string}>(
+      '/api/vault/backup-ticket',
+      {method: 'POST'},
+      token,
+    );
+  },
+
+  restoreVaultBackup(
+    token: string,
+    file: File,
+  ): Promise<{
+    restored: boolean;
+    token: string;
+    member: Member | null;
+    householdName: string;
+    messageCount: number;
+    fileCount: number;
+  }> {
+    const form = new FormData();
+    form.append('file', file);
+    return requestJson<{
+      restored: boolean;
+      token: string;
+      member: Member | null;
+      householdName: string;
+      messageCount: number;
+      fileCount: number;
+    }>(
+      '/api/vault/restore',
+      {
+        method: 'POST',
+        body: form,
+      },
+      token,
+    );
+  },
+
+  async discoverLanServers(timeoutMs = 2400): Promise<DiscoveredServer[]> {
+    if (typeof window === 'undefined') return [];
+    const bridge = window.HowlAndroid;
+    if (typeof bridge?.discoverServersAsync === 'function') {
+      ensureDiscoveryResolver();
+      nativeReqSeq += 1;
+      const requestId = `disc_${Date.now()}_${nativeReqSeq}`;
+      return new Promise<DiscoveredServer[]>((resolve) => {
+        const timer = window.setTimeout(() => {
+          if (pendingDiscoveryRequests.delete(requestId)) {
+            resolve([]);
+          }
+        }, timeoutMs + 5500);
+        pendingDiscoveryRequests.set(requestId, {resolve, timer});
+        try {
+          bridge.discoverServersAsync!(requestId, timeoutMs);
+        } catch {
+          pendingDiscoveryRequests.delete(requestId);
+          window.clearTimeout(timer);
+          resolve([]);
+        }
+      });
+    }
+    return [];
   },
 
   async fetchWindowsScript(token: string, format: 'ps1' | 'bat'): Promise<string> {

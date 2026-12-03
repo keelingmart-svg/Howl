@@ -61,10 +61,15 @@ if (fs.existsSync(manifestPath)) {
   const requiredPermissions = [
     '<uses-permission android:name="android.permission.INTERNET" />',
     '<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />',
+    '<uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />',
+    '<uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />',
     '<uses-permission android:name="android.permission.CAMERA" />',
     '<uses-permission android:name="android.permission.RECORD_AUDIO" />',
     '<uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />',
     '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />',
+    '<uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />',
+    '<uses-permission android:name="android.permission.WAKE_LOCK" />',
+    '<uses-permission android:name="android.permission.VIBRATE" />',
     '<uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />',
   ];
 
@@ -134,6 +139,7 @@ if (fs.existsSync(path.dirname(mainActivityPath))) {
 
 import android.Manifest;
 import android.app.DownloadManager;
+import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
@@ -145,9 +151,12 @@ import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.media.MediaScannerConnection;
 import android.net.ConnectivityManager;
+import android.net.LinkAddress;
+import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.Uri;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
@@ -157,8 +166,11 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewParent;
 import android.view.Window;
+import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.PermissionRequest;
 import android.webkit.URLUtil;
+import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.widget.Toast;
@@ -178,25 +190,42 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
 import java.net.HttpURLConnection;
+import java.net.Inet4Address;
+import java.net.InetAddress;
 import java.net.ProtocolException;
+import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 public class MainActivity extends BridgeActivity {
   private static final String CHANNEL_ID = "howl_messages";
+  private static final String CALL_CHANNEL_ID = "howl_calls_v2";
   private static final String EXTRA_CHANNEL_ID = "howl_channel_id";
+  private static final String EXTRA_CALL_ACTION = "howl_call_action";
+  private static final String EXTRA_CALL_MODE = "howl_call_mode";
+  private static final int CALL_NOTIFICATION_ID = 9001;
   private static final int REQ_POST_NOTIFICATIONS = 1001;
   private static final int REQ_RECORD_AUDIO = 1002;
+  private static final int REQ_WEBRTC_MEDIA = 1003;
 
   private final AtomicInteger notificationIdCounter = new AtomicInteger(100);
   private final ExecutorService httpExecutor = Executors.newFixedThreadPool(4);
   private volatile String pendingChannelId = "";
+  private volatile String pendingCallActionJson = "";
+  private PermissionRequest pendingWebRtcPermissionRequest = null;
   private boolean imeWasVisible = false;
   private int lastImeBottom = 0;
 
@@ -244,15 +273,39 @@ public class MainActivity extends BridgeActivity {
 
   private void createNotificationChannel() {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-      NotificationChannel channel = new NotificationChannel(
-          CHANNEL_ID,
-          "Howl Family Messages",
-          NotificationManager.IMPORTANCE_HIGH
-      );
-      channel.setDescription("Alerts for incoming private household messages and photos");
       NotificationManager manager = getSystemService(NotificationManager.class);
       if (manager != null) {
+        NotificationChannel channel = new NotificationChannel(
+            CHANNEL_ID,
+            "Howl Family Messages",
+            NotificationManager.IMPORTANCE_HIGH
+        );
+        channel.setDescription("Alerts for incoming private household messages and photos");
         manager.createNotificationChannel(channel);
+
+        NotificationChannel callChannel = new NotificationChannel(
+            CALL_CHANNEL_ID,
+            "Howl Incoming Calls",
+            NotificationManager.IMPORTANCE_HIGH
+        );
+        callChannel.setDescription("Ongoing ringing alerts with Answer and Decline buttons for incoming voice and video calls");
+        callChannel.enableVibration(true);
+        callChannel.setVibrationPattern(new long[]{0, 450, 250, 450, 250, 450});
+        callChannel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+        try {
+          callChannel.setBypassDnd(true);
+        } catch (Throwable ignored) {}
+        android.media.AudioAttributes callAudioAttrs = new android.media.AudioAttributes.Builder()
+            .setUsage(android.media.AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build();
+        android.net.Uri ringtoneUri = android.media.RingtoneManager.getDefaultUri(
+            android.media.RingtoneManager.TYPE_RINGTONE
+        );
+        if (ringtoneUri != null) {
+          callChannel.setSound(ringtoneUri, callAudioAttrs);
+        }
+        manager.createNotificationChannel(callChannel);
       }
     }
   }
@@ -260,6 +313,32 @@ public class MainActivity extends BridgeActivity {
   private void captureChannelFromIntent(Intent intent) {
     if (intent == null) return;
     String chId = intent.getStringExtra(EXTRA_CHANNEL_ID);
+    String callAction = intent.getStringExtra(EXTRA_CALL_ACTION);
+    String callMode = intent.getStringExtra(EXTRA_CALL_MODE);
+
+    if (callAction != null && !callAction.trim().isEmpty()) {
+      String cleanAction = callAction.trim();
+      String cleanCh = chId == null ? "" : chId.trim();
+      String cleanMode = "video".equals(callMode) ? "video" : "audio";
+      try {
+        NotificationManagerCompat.from(this).cancel(CALL_NOTIFICATION_ID);
+      } catch (Throwable ignored) {}
+      try {
+        JSONObject payload = new JSONObject();
+        payload.put("action", cleanAction);
+        payload.put("channelId", cleanCh);
+        payload.put("mode", cleanMode);
+        pendingCallActionJson = payload.toString();
+      } catch (Throwable ignored) {}
+      if (!"decline".equals(cleanAction) && !cleanCh.isEmpty()) {
+        pendingChannelId = cleanCh;
+      }
+      intent.removeExtra(EXTRA_CALL_ACTION);
+      intent.removeExtra(EXTRA_CALL_MODE);
+      intent.removeExtra(EXTRA_CHANNEL_ID);
+      return;
+    }
+
     if (chId != null && !chId.trim().isEmpty()) {
       pendingChannelId = chId.trim();
       intent.removeExtra(EXTRA_CHANNEL_ID);
@@ -267,15 +346,25 @@ public class MainActivity extends BridgeActivity {
   }
 
   private void notifyWebOfPendingChannel() {
-    if (pendingChannelId == null || pendingChannelId.isEmpty()) return;
+    boolean hasCh = pendingChannelId != null && !pendingChannelId.isEmpty();
+    boolean hasCall = pendingCallActionJson != null && !pendingCallActionJson.isEmpty();
+    if (!hasCh && !hasCall) return;
     runOnUiThread(() -> {
       if (getBridge() == null) return;
       WebView webView = getBridge().getWebView();
       if (webView != null) {
-        webView.evaluateJavascript(
-            "window.dispatchEvent(new Event('howl:pending-channel'));",
-            null
-        );
+        if (hasCh) {
+          webView.evaluateJavascript(
+              "window.dispatchEvent(new Event('howl:pending-channel'));",
+              null
+          );
+        }
+        if (hasCall) {
+          webView.evaluateJavascript(
+              "window.dispatchEvent(new Event('howl:call-action'));",
+              null
+          );
+        }
       }
     });
   }
@@ -301,7 +390,58 @@ public class MainActivity extends BridgeActivity {
     WebView webView = getBridge().getWebView();
     if (webView != null) {
       webView.getSettings().setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+      webView.getSettings().setMediaPlaybackRequiresUserGesture(false);
       webView.addJavascriptInterface(new HowlAndroidBridge(), "HowlAndroid");
+      final WebChromeClient existingChrome = webView.getWebChromeClient();
+      webView.setWebChromeClient(new WebChromeClient() {
+        @Override
+        public void onPermissionRequest(final PermissionRequest request) {
+          runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed() || request == null) return;
+            String[] resources = request.getResources();
+            java.util.List<String> neededAndroidPerms = new java.util.ArrayList<>();
+            for (String res : resources) {
+              if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)
+                  && ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.RECORD_AUDIO)
+                      != PackageManager.PERMISSION_GRANTED) {
+                neededAndroidPerms.add(Manifest.permission.RECORD_AUDIO);
+              }
+              if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res)
+                  && ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.CAMERA)
+                      != PackageManager.PERMISSION_GRANTED) {
+                neededAndroidPerms.add(Manifest.permission.CAMERA);
+              }
+            }
+            if (neededAndroidPerms.isEmpty()) {
+              request.grant(resources);
+            } else {
+              if (pendingWebRtcPermissionRequest != null) {
+                try {
+                  pendingWebRtcPermissionRequest.deny();
+                } catch (Throwable ignored) {}
+              }
+              pendingWebRtcPermissionRequest = request;
+              ActivityCompat.requestPermissions(
+                  MainActivity.this,
+                  neededAndroidPerms.toArray(new String[0]),
+                  REQ_WEBRTC_MEDIA
+              );
+            }
+          });
+        }
+
+        @Override
+        public boolean onShowFileChooser(
+            WebView view,
+            android.webkit.ValueCallback<Uri[]> filePathCallback,
+            FileChooserParams fileChooserParams
+        ) {
+          if (existingChrome != null) {
+            return existingChrome.onShowFileChooser(view, filePathCallback, fileChooserParams);
+          }
+          return super.onShowFileChooser(view, filePathCallback, fileChooserParams);
+        }
+      });
       webView.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) -> {
         try {
           if (url == null || url.isEmpty()) return;
@@ -311,6 +451,36 @@ public class MainActivity extends BridgeActivity {
           }
         } catch (Throwable ignored) {
           // Never crash on download listener errors
+        }
+      });
+    }
+  }
+
+  @Override
+  public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+    super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+    if (requestCode == REQ_WEBRTC_MEDIA && pendingWebRtcPermissionRequest != null) {
+      final PermissionRequest req = pendingWebRtcPermissionRequest;
+      pendingWebRtcPermissionRequest = null;
+      boolean allGranted = grantResults != null && grantResults.length > 0;
+      if (allGranted) {
+        for (int res : grantResults) {
+          if (res != PackageManager.PERMISSION_GRANTED) {
+            allGranted = false;
+            break;
+          }
+        }
+      }
+      final boolean granted = allGranted;
+      runOnUiThread(() -> {
+        try {
+          if (granted) {
+            req.grant(req.getResources());
+          } else {
+            req.deny();
+          }
+        } catch (Throwable ignored) {
+          // Ignore already-settled permission request
         }
       });
     }
@@ -455,6 +625,56 @@ public class MainActivity extends BridgeActivity {
     return obj;
   }
 
+  private void deliverDiscoveryResult(String requestId, JSONArray servers) {
+    if (isFinishing() || isDestroyed()) return;
+    try {
+      final String safeId = JSONObject.quote(requestId == null ? "" : requestId);
+      final String safePayload = JSONObject.quote(servers.toString())
+          .replace("\\u2028", "\\\\u2028")
+          .replace("\\u2029", "\\\\u2029");
+      runOnUiThread(() -> {
+        try {
+          if (isFinishing() || isDestroyed() || getBridge() == null) return;
+          WebView webView = getBridge().getWebView();
+          if (webView != null) {
+            String js = "window.__howlDiscoveryResolve && window.__howlDiscoveryResolve("
+                + safeId + ", " + safePayload + ");";
+            webView.evaluateJavascript(js, null);
+          }
+        } catch (Throwable ignored) {
+          // Never crash on WebView discovery callback delivery
+        }
+      });
+    } catch (Throwable ignored) {
+      // Ignore serialization error
+    }
+  }
+
+  private String getWifiIpv4Prefix() {
+    try {
+      ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+      Network wifiNet = findActiveWifiNetwork();
+      if (cm == null || wifiNet == null) return null;
+      LinkProperties props = cm.getLinkProperties(wifiNet);
+      if (props == null) return null;
+      for (LinkAddress la : props.getLinkAddresses()) {
+        InetAddress addr = la.getAddress();
+        if (addr instanceof Inet4Address && !addr.isLoopbackAddress()) {
+          String ip = addr.getHostAddress();
+          if (ip != null) {
+            String[] parts = ip.split("\\\\.");
+            if (parts.length == 4) {
+              return parts[0] + "." + parts[1] + "." + parts[2];
+            }
+          }
+        }
+      }
+    } catch (Throwable ignored) {
+      // Fall through
+    }
+    return null;
+  }
+
   private boolean enqueueUrlDownload(String fileName, String mimeType, String url) {
     try {
       String safeName = sanitizeFileName(fileName);
@@ -537,6 +757,35 @@ public class MainActivity extends BridgeActivity {
       String ch = pendingChannelId;
       pendingChannelId = "";
       return ch == null ? "" : ch;
+    }
+
+    @JavascriptInterface
+    public String consumePendingCallAction() {
+      String payload = pendingCallActionJson;
+      pendingCallActionJson = "";
+      return payload == null ? "" : payload;
+    }
+
+    @JavascriptInterface
+    public void setCallWakeLock(boolean active) {
+      runOnUiThread(() -> {
+        if (isFinishing() || isDestroyed()) return;
+        try {
+          if (active) {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+              setShowWhenLocked(true);
+              setTurnScreenOn(true);
+            }
+          } else {
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+              setShowWhenLocked(false);
+              setTurnScreenOn(false);
+            }
+          }
+        } catch (Throwable ignored) {}
+      });
     }
 
     @JavascriptInterface
@@ -746,6 +995,7 @@ public class MainActivity extends BridgeActivity {
         String base64Data,
         String textField,
         String ttlSeconds,
+        String replyToId,
         int timeoutMs
     ) {
       if (isFinishing() || isDestroyed()) return;
@@ -782,6 +1032,13 @@ public class MainActivity extends BridgeActivity {
               multipart.write(("Content-Disposition: form-data; name=\\"ttlSeconds\\"" + crlf + crlf)
                   .getBytes(StandardCharsets.UTF_8));
               multipart.write(ttlSeconds.trim().getBytes(StandardCharsets.UTF_8));
+              multipart.write(crlf.getBytes(StandardCharsets.UTF_8));
+            }
+            if (replyToId != null && !replyToId.trim().isEmpty()) {
+              multipart.write(("--" + boundary + crlf).getBytes(StandardCharsets.UTF_8));
+              multipart.write(("Content-Disposition: form-data; name=\\"replyToId\\"" + crlf + crlf)
+                  .getBytes(StandardCharsets.UTF_8));
+              multipart.write(replyToId.trim().getBytes(StandardCharsets.UTF_8));
               multipart.write(crlf.getBytes(StandardCharsets.UTF_8));
             }
 
@@ -848,6 +1105,169 @@ public class MainActivity extends BridgeActivity {
     }
 
     @JavascriptInterface
+    public void discoverServersAsync(String requestId, int timeoutMs) {
+      if (isFinishing() || isDestroyed()) return;
+      final String reqId = requestId == null ? "" : requestId;
+      final int udpWindowMs = Math.max(1200, Math.min(timeoutMs > 0 ? timeoutMs : 2400, 4500));
+
+      httpExecutor.execute(() -> {
+        final Map<String, JSONObject> found = new LinkedHashMap<>();
+        WifiManager.MulticastLock multicastLock = null;
+        DatagramSocket socket = null;
+
+        try {
+          try {
+            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            if (wm != null) {
+              multicastLock = wm.createMulticastLock("howl_lan_discovery");
+              multicastLock.setReferenceCounted(true);
+              multicastLock.acquire();
+            }
+          } catch (Throwable ignored) {
+            // MulticastLock is best-effort
+          }
+
+          String prefix = getWifiIpv4Prefix();
+
+          // Phase 1: UDP broadcast discovery on port 41234
+          try {
+            socket = new DatagramSocket();
+            socket.setBroadcast(true);
+            socket.setSoTimeout(350);
+
+            byte[] probe = "HOWL_DISCOVER".getBytes(StandardCharsets.UTF_8);
+            try {
+              InetAddress globalBcast = InetAddress.getByName("255.255.255.255");
+              socket.send(new DatagramPacket(probe, probe.length, globalBcast, 41234));
+            } catch (Throwable ignored) {
+              // Ignore global broadcast send failure
+            }
+            if (prefix != null) {
+              try {
+                InetAddress subnetBcast = InetAddress.getByName(prefix + ".255");
+                socket.send(new DatagramPacket(probe, probe.length, subnetBcast, 41234));
+              } catch (Throwable ignored) {
+                // Ignore subnet broadcast send failure
+              }
+            }
+
+            long deadline = System.currentTimeMillis() + udpWindowMs;
+            byte[] buf = new byte[4096];
+            while (System.currentTimeMillis() < deadline) {
+              try {
+                DatagramPacket packet = new DatagramPacket(buf, buf.length);
+                socket.receive(packet);
+                String body = new String(packet.getData(), 0, packet.getLength(), StandardCharsets.UTF_8).trim();
+                JSONObject json = new JSONObject(body);
+                if (!"howl-server".equals(json.optString("type"))) continue;
+
+                String proto = "https".equalsIgnoreCase(json.optString("protocol")) ? "https" : "http";
+                int port = json.optInt("port", 3000);
+                String senderIp = packet.getAddress() != null ? packet.getAddress().getHostAddress() : "";
+                String url = (senderIp != null && !senderIp.isEmpty())
+                    ? (proto + "://" + senderIp + ":" + port)
+                    : json.optString("url", "");
+                if (url.isEmpty()) continue;
+
+                JSONObject entry = new JSONObject();
+                entry.put("url", url);
+                entry.put("householdName", json.optString("householdName", "Our Home"));
+                entry.put("protocol", proto);
+                entry.put("port", port);
+                entry.put("discoveredVia", "udp");
+                synchronized (found) {
+                  found.put(url, entry);
+                }
+              } catch (SocketTimeoutException ignored) {
+                // Loop until deadline
+              } catch (Throwable ignored) {
+                // Ignore malformed UDP replies
+              }
+            }
+          } catch (Throwable ignored) {
+            // Fall through to subnet HTTP probe if UDP blocked
+          } finally {
+            if (socket != null) {
+              try {
+                socket.close();
+              } catch (Throwable ignored) {
+                // Ignore close error
+              }
+            }
+          }
+
+          // Phase 2: Fast parallel /24 Wi-Fi HTTP fallback probe if UDP returned no server
+          if (found.isEmpty() && prefix != null) {
+            ExecutorService probePool = Executors.newFixedThreadPool(32);
+            CountDownLatch latch = new CountDownLatch(254);
+            try {
+              for (int host = 1; host <= 254; host++) {
+                final String targetIp = prefix + "." + host;
+                probePool.execute(() -> {
+                  HttpURLConnection conn = null;
+                  try {
+                    String candidateBase = "http://" + targetIp + ":3000";
+                    URL probeUrl = new URL(candidateBase + "/api/auth/status");
+                    conn = openConnectionForUrl(probeUrl, true);
+                    conn.setConnectTimeout(420);
+                    conn.setReadTimeout(650);
+                    conn.setUseCaches(false);
+                    conn.setRequestMethod("GET");
+                    conn.setRequestProperty("Connection", "close");
+                    int code = conn.getResponseCode();
+                    if (code == 200) {
+                      String text = readStreamUtf8(conn.getInputStream());
+                      JSONObject statusJson = new JSONObject(text);
+                      if (statusJson.has("setupRequired") && statusJson.has("householdName")) {
+                        JSONObject entry = new JSONObject();
+                        entry.put("url", candidateBase);
+                        entry.put("householdName", statusJson.optString("householdName", "Our Home"));
+                        entry.put("protocol", "http");
+                        entry.put("port", 3000);
+                        entry.put("discoveredVia", "subnet");
+                        synchronized (found) {
+                          found.put(candidateBase, entry);
+                        }
+                      }
+                    }
+                  } catch (Throwable ignored) {
+                    // Host not running Howl
+                  } finally {
+                    if (conn != null) {
+                      conn.disconnect();
+                    }
+                    latch.countDown();
+                  }
+                });
+              }
+              latch.await(4200, TimeUnit.MILLISECONDS);
+            } catch (Throwable ignored) {
+              // Interrupted or failed probe
+            } finally {
+              probePool.shutdownNow();
+            }
+          }
+        } finally {
+          if (multicastLock != null && multicastLock.isHeld()) {
+            try {
+              multicastLock.release();
+            } catch (Throwable ignored) {
+              // Ignore release error
+            }
+          }
+        }
+
+        JSONArray result = new JSONArray();
+        synchronized (found) {
+          for (JSONObject item : found.values()) {
+            result.put(item);
+          }
+        }
+        deliverDiscoveryResult(reqId, result);
+      });
+    }
+
+    @JavascriptInterface
     public void notify(String title, String body, String channelId) {
       if (isFinishing() || isDestroyed()) return;
       if (!hasNotificationPermission()) return;
@@ -887,6 +1307,152 @@ public class MainActivity extends BridgeActivity {
         } catch (Throwable ignored) {
           // Never allow notification posting errors to interrupt chat
         }
+      });
+    }
+
+    @JavascriptInterface
+    public void notifyCall(String title, String body, String channelId) {
+      notifyCall(title, body, channelId, "audio");
+    }
+
+    @JavascriptInterface
+    public void notifyCall(String title, String body, String channelId, String mode) {
+      if (isFinishing() || isDestroyed()) return;
+      if (!hasNotificationPermission()) return;
+      final String safeTitle = (title == null || title.trim().isEmpty()) ? "Incoming Howl Call" : title.trim();
+      final String safeBody = (body == null || body.trim().isEmpty()) ? "Tap to answer" : body.trim();
+      final String safeChannel = channelId == null ? "" : channelId.trim();
+      final String safeMode = "video".equals(mode) ? "video" : "audio";
+      final String answerLabel = "video".equals(safeMode) ? "Answer Video" : "Answer";
+
+      runOnUiThread(() -> {
+        if (isFinishing() || isDestroyed()) return;
+        try {
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true);
+            setTurnScreenOn(true);
+          }
+
+          int pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
+
+          Intent openIntent = new Intent(MainActivity.this, MainActivity.class);
+          openIntent.setFlags(
+              Intent.FLAG_ACTIVITY_SINGLE_TOP
+                  | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                  | Intent.FLAG_ACTIVITY_NEW_TASK
+          );
+          openIntent.putExtra(EXTRA_CHANNEL_ID, safeChannel);
+          openIntent.putExtra(EXTRA_CALL_ACTION, "open");
+          openIntent.putExtra(EXTRA_CALL_MODE, safeMode);
+          PendingIntent openPendingIntent = PendingIntent.getActivity(
+              MainActivity.this,
+              9010,
+              openIntent,
+              pendingFlags
+          );
+
+          Intent answerIntent = new Intent(MainActivity.this, MainActivity.class);
+          answerIntent.setFlags(
+              Intent.FLAG_ACTIVITY_SINGLE_TOP
+                  | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                  | Intent.FLAG_ACTIVITY_NEW_TASK
+          );
+          answerIntent.putExtra(EXTRA_CHANNEL_ID, safeChannel);
+          answerIntent.putExtra(EXTRA_CALL_ACTION, "answer");
+          answerIntent.putExtra(EXTRA_CALL_MODE, safeMode);
+          PendingIntent answerPendingIntent = PendingIntent.getActivity(
+              MainActivity.this,
+              9011,
+              answerIntent,
+              pendingFlags
+          );
+
+          Intent declineIntent = new Intent(MainActivity.this, MainActivity.class);
+          declineIntent.setFlags(
+              Intent.FLAG_ACTIVITY_SINGLE_TOP
+                  | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                  | Intent.FLAG_ACTIVITY_NEW_TASK
+          );
+          declineIntent.putExtra(EXTRA_CHANNEL_ID, safeChannel);
+          declineIntent.putExtra(EXTRA_CALL_ACTION, "decline");
+          declineIntent.putExtra(EXTRA_CALL_MODE, safeMode);
+          PendingIntent declinePendingIntent = PendingIntent.getActivity(
+              MainActivity.this,
+              9012,
+              declineIntent,
+              pendingFlags
+          );
+
+          NotificationCompat.Builder builder = new NotificationCompat.Builder(MainActivity.this, CALL_CHANNEL_ID)
+              .setSmallIcon(android.R.drawable.sym_call_incoming)
+              .setContentTitle(safeTitle)
+              .setContentText(safeBody)
+              .setStyle(new NotificationCompat.BigTextStyle().bigText(safeBody))
+              .setPriority(NotificationCompat.PRIORITY_MAX)
+              .setCategory(NotificationCompat.CATEGORY_CALL)
+              .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+              .setOngoing(true)
+              .setAutoCancel(false)
+              .setTimeoutAfter(90000)
+              .setVibrate(new long[]{0, 450, 250, 450, 250, 450})
+              .setContentIntent(openPendingIntent)
+              .setFullScreenIntent(openPendingIntent, true)
+              .addAction(android.R.drawable.ic_menu_call, answerLabel, answerPendingIntent)
+              .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Decline", declinePendingIntent);
+
+          Notification notif = builder.build();
+          notif.flags |= Notification.FLAG_INSISTENT;
+          NotificationManagerCompat.from(MainActivity.this).notify(CALL_NOTIFICATION_ID, notif);
+        } catch (Throwable ignored) {
+          // Never allow call notification errors to crash the activity
+        }
+      });
+    }
+
+    @JavascriptInterface
+    public void cancelCallNotification() {
+      runOnUiThread(() -> {
+        try {
+          NotificationManagerCompat.from(MainActivity.this).cancel(CALL_NOTIFICATION_ID);
+        } catch (Throwable ignored) {}
+      });
+    }
+
+    @JavascriptInterface
+    public void notifyMissedCall(String title, String body, String channelId) {
+      if (isFinishing() || isDestroyed()) return;
+      if (!hasNotificationPermission()) return;
+      final String safeTitle = (title == null || title.trim().isEmpty()) ? "Missed Howl Call" : title.trim();
+      final String safeBody = (body == null || body.trim().isEmpty()) ? "Tap to open chat" : body.trim();
+      final String safeChannel = channelId == null ? "" : channelId.trim();
+
+      runOnUiThread(() -> {
+        if (isFinishing() || isDestroyed()) return;
+        try {
+          NotificationManagerCompat.from(MainActivity.this).cancel(CALL_NOTIFICATION_ID);
+          Intent openIntent = new Intent(MainActivity.this, MainActivity.class);
+          openIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+          if (!safeChannel.isEmpty()) {
+            openIntent.putExtra(EXTRA_CHANNEL_ID, safeChannel);
+          }
+          int requestCode = notificationIdCounter.incrementAndGet();
+          int pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
+          PendingIntent pendingIntent = PendingIntent.getActivity(
+              MainActivity.this,
+              requestCode,
+              openIntent,
+              pendingFlags
+          );
+          NotificationCompat.Builder builder = new NotificationCompat.Builder(MainActivity.this, CHANNEL_ID)
+              .setSmallIcon(android.R.drawable.sym_call_missed)
+              .setContentTitle(safeTitle)
+              .setContentText(safeBody)
+              .setPriority(NotificationCompat.PRIORITY_HIGH)
+              .setCategory(NotificationCompat.CATEGORY_MISSED_CALL)
+              .setAutoCancel(true)
+              .setContentIntent(pendingIntent);
+          NotificationManagerCompat.from(MainActivity.this).notify(requestCode, builder.build());
+        } catch (Throwable ignored) {}
       });
     }
   }

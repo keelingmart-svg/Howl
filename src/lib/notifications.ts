@@ -217,3 +217,178 @@ export async function dispatchSystemNotification(options: {
 
   return false;
 }
+
+let activeWebCallNotification: Notification | null = null;
+
+export function cancelIncomingCallNotification(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.HowlAndroid?.cancelCallNotification?.();
+  } catch {
+    // Ignore native cancel errors
+  }
+  if (activeWebCallNotification) {
+    try {
+      activeWebCallNotification.close();
+    } catch {
+      // Ignore close errors
+    }
+    activeWebCallNotification = null;
+  }
+}
+
+export function setNativeCallWakeLock(active: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.HowlAndroid?.setCallWakeLock?.(active);
+  } catch {
+    // Ignore wake-lock errors on unsupported runtimes
+  }
+}
+
+export async function dispatchIncomingCallNotification(options: {
+  title: string;
+  body: string;
+  channelId: string;
+  mode?: 'audio' | 'video';
+  onWebClick?: (channelId: string) => void;
+}): Promise<boolean> {
+  if (typeof window === 'undefined') return false;
+
+  const title = sanitizeAlertText(options.title, 80) || 'Incoming Howl Call';
+  const body = sanitizeAlertText(options.body, 180) || 'Tap to answer';
+  const mode = options.mode === 'video' ? 'video' : 'audio';
+  const {isNativeAndroid, isDesktopApp} = detectNativeRuntime();
+
+  // 1. Standalone Android APK dedicated ongoing call notification with Answer/Decline actions
+  if (isNativeAndroid) {
+    try {
+      if (typeof window.HowlAndroid?.notifyCall === 'function') {
+        window.HowlAndroid.notifyCall(title, body, options.channelId, mode);
+        return true;
+      }
+      if (typeof window.HowlAndroid?.notify === 'function') {
+        window.HowlAndroid.notify(title, body, options.channelId);
+        return true;
+      }
+    } catch {
+      return false;
+    }
+  }
+
+  // 2. Standalone Windows 11 Electron native toast notification
+  if (isDesktopApp && window.howlDesktop?.notify) {
+    try {
+      return await window.howlDesktop.notify({
+        title,
+        body,
+        channelId: options.channelId,
+        silent: false,
+      });
+    } catch {
+      return false;
+    }
+  }
+
+  // 3. Browser / PWA Web Notification API when minimized or unfocused
+  if ('Notification' in window && Notification.permission === 'granted') {
+    if (document.hidden || !document.hasFocus()) {
+      try {
+        if (activeWebCallNotification) {
+          try {
+            activeWebCallNotification.close();
+          } catch {
+            // Ignore close error
+          }
+        }
+        const n = new Notification(title, {
+          body,
+          tag: `howl-call-${options.channelId}`,
+          icon: '/pwa-192x192.png',
+          requireInteraction: true,
+          silent: false,
+        });
+        activeWebCallNotification = n;
+        n.onclick = () => {
+          window.focus();
+          options.onWebClick?.(options.channelId);
+          n.close();
+          activeWebCallNotification = null;
+        };
+        n.onclose = () => {
+          if (activeWebCallNotification === n) {
+            activeWebCallNotification = null;
+          }
+        };
+        return true;
+      } catch {
+        return false;
+      }
+    }
+  }
+
+  return false;
+}
+
+export async function dispatchMissedCallNotification(options: {
+  title: string;
+  body: string;
+  channelId: string;
+  onWebClick?: (channelId: string) => void;
+}): Promise<boolean> {
+  if (typeof window === 'undefined') return false;
+
+  const title = sanitizeAlertText(options.title, 80) || 'Missed Howl Call';
+  const body = sanitizeAlertText(options.body, 180) || 'Tap to open chat';
+  const {isNativeAndroid, isDesktopApp} = detectNativeRuntime();
+
+  if (isNativeAndroid) {
+    try {
+      if (typeof window.HowlAndroid?.notifyMissedCall === 'function') {
+        window.HowlAndroid.notifyMissedCall(title, body, options.channelId);
+        return true;
+      }
+      if (typeof window.HowlAndroid?.notify === 'function') {
+        window.HowlAndroid.notify(title, body, options.channelId);
+        return true;
+      }
+    } catch {
+      return false;
+    }
+  }
+
+  if (isDesktopApp && window.howlDesktop?.notify) {
+    try {
+      return await window.howlDesktop.notify({
+        title,
+        body,
+        channelId: options.channelId,
+        silent: false,
+      });
+    } catch {
+      return false;
+    }
+  }
+
+  if ('Notification' in window && Notification.permission === 'granted') {
+    if (document.hidden || !document.hasFocus()) {
+      try {
+        const n = new Notification(title, {
+          body,
+          tag: `howl-missed-${options.channelId}`,
+          icon: '/pwa-192x192.png',
+        });
+        n.onclick = () => {
+          window.focus();
+          options.onWebClick?.(options.channelId);
+          n.close();
+        };
+        return true;
+      } catch {
+        return false;
+      }
+    }
+  }
+
+  return false;
+}

@@ -34,10 +34,21 @@
     <script>
       (function () {
         try {
+          var validPresets = [
+            'midnight-forest',
+            'datapad',
+            'nordic-frost',
+            'warm-hearth',
+            'obsidian-oled',
+            'sunset-orchard',
+          ];
           var preset = localStorage.getItem('howl_theme_preset');
-          if (preset !== 'midnight-forest' && preset !== 'datapad') preset = 'midnight-forest';
+          if (validPresets.indexOf(preset) === -1) preset = 'midnight-forest';
           var mode = localStorage.getItem('howl_color_mode');
-          if (mode !== 'dark' && mode !== 'light') mode = 'dark';
+          if (mode !== 'dark' && mode !== 'light' && mode !== 'system') mode = 'system';
+          var prefersDark =
+            window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          var resolvedMode = mode === 'system' ? (prefersDark ? 'dark' : 'light') : mode;
           var faction = localStorage.getItem('howl_datapad_faction');
           if (['rebel', 'imperial', 'mandalorian', 'jedi'].indexOf(faction) === -1) faction = 'rebel';
           var scanlines = localStorage.getItem('howl_datapad_scanlines');
@@ -48,10 +59,18 @@
           root.dataset.faction = faction;
           root.dataset.scanlines = scanlines === 'false' ? 'false' : 'true';
           root.dataset.aurebeshColor = aurebeshColor;
-          root.classList.toggle('dark', mode === 'dark');
+          root.classList.toggle('dark', resolvedMode === 'dark');
           var colors = {
             'midnight-forest:dark': '#0E1311',
             'midnight-forest:light': '#FAF8F5',
+            'nordic-frost:dark': '#0B1218',
+            'nordic-frost:light': '#F4F7FA',
+            'warm-hearth:dark': '#14100E',
+            'warm-hearth:light': '#FAF6F1',
+            'obsidian-oled:dark': '#000000',
+            'obsidian-oled:light': '#F7F8FA',
+            'sunset-orchard:dark': '#141016',
+            'sunset-orchard:light': '#FBF6F3',
             'datapad:rebel:dark': '#0B0F13',
             'datapad:rebel:light': '#EDF2F5',
             'datapad:imperial:dark': '#090B0E',
@@ -61,7 +80,10 @@
             'datapad:jedi:dark': '#0A0F15',
             'datapad:jedi:light': '#EDF3F7',
           };
-          var key = preset === 'datapad' ? 'datapad:' + faction + ':' + mode : preset + ':' + mode;
+          var key =
+            preset === 'datapad'
+              ? 'datapad:' + faction + ':' + resolvedMode
+              : preset + ':' + resolvedMode;
           var meta = document.querySelector('meta[name="theme-color"]');
           if (meta) meta.setAttribute('content', colors[key] || '#0E1311');
 

@@ -61,6 +61,15 @@ service cloud.firestore {
         && get(/databases/$(database)/documents/households/$(householdId)/members/$(request.auth.uid)).data.role == 'owner';
     }
 
+    function canAccessChannel(householdId, channelId) {
+      return isValidId(channelId)
+        && exists(/databases/$(database)/documents/households/$(householdId)/channels/$(channelId))
+        && (
+          get(/databases/$(database)/documents/households/$(householdId)/channels/$(channelId)).data.type != 'dm'
+          || request.auth.uid in get(/databases/$(database)/documents/households/$(householdId)/channels/$(channelId)).data.participantIds
+        );
+    }
+
     // --- Validation Blueprints (Anti-Update-Gap) ---
     function isValidUserProfile(data, uid) {
       return data.keys().hasAll(['uid', 'activeHouseholdId', 'displayName', 'tone', 'updatedAt'])
@@ -118,6 +127,52 @@ service cloud.firestore {
         );
     }
 
+    function isValidPinnedNote(note) {
+      return note == null
+        || (
+          note is map
+          && note.keys().hasAll(['text', 'updatedBy', 'updatedAt'])
+          && note.keys().hasOnly(['text', 'updatedBy', 'updatedAt'])
+          && note.text is string && note.text.size() >= 1 && note.text.size() <= 600
+          && note.updatedBy is string && note.updatedBy.size() >= 1 && note.updatedBy.size() <= 32
+          && note.updatedAt is int && note.updatedAt > 0
+        );
+    }
+
+    function isValidReplyTo(reply) {
+      return reply == null
+        || (
+          reply is map
+          && reply.keys().hasAll(['id', 'senderName', 'textPreview', 'hasAttachment'])
+          && reply.keys().hasOnly(['id', 'senderName', 'textPreview', 'hasAttachment'])
+          && reply.id is string && isValidId(reply.id)
+          && reply.senderName is string && reply.senderName.size() >= 1 && reply.senderName.size() <= 32
+          && reply.textPreview is string && reply.textPreview.size() <= 160
+          && reply.hasAttachment is bool
+        );
+    }
+
+    function isValidReactionUidList(val) {
+      return val is list
+        && val.size() <= 32
+        && (val.size() == 0 || (val[0] is string && isValidId(val[0])));
+    }
+
+    function isValidReactionsMap(reactions) {
+      return reactions == null
+        || (
+          reactions is map
+          && reactions.size() <= 6
+          && reactions.keys().hasOnly(['❤️', '👍', '😂', '😮', '🙏', '🎉'])
+          && (!('❤️' in reactions) || isValidReactionUidList(reactions['❤️']))
+          && (!('👍' in reactions) || isValidReactionUidList(reactions['👍']))
+          && (!('😂' in reactions) || isValidReactionUidList(reactions['😂']))
+          && (!('😮' in reactions) || isValidReactionUidList(reactions['😮']))
+          && (!('🙏' in reactions) || isValidReactionUidList(reactions['🙏']))
+          && (!('🎉' in reactions) || isValidReactionUidList(reactions['🎉']))
+        );
+    }
+
     function isValidChannel(data, householdId, channelId) {
       return data.keys().hasAll([
           'id', 'householdId', 'type', 'name', 'description',
@@ -129,7 +184,7 @@ service cloud.firestore {
           'id', 'householdId', 'type', 'name', 'description',
           'defaultTtlSeconds', 'participantIds', 'createdBy',
           'createdAt', 'updatedAt', 'lastMessageAt',
-          'lastMessagePreview', 'lastSenderName', 'isSystem'
+          'lastMessagePreview', 'lastSenderName', 'isSystem', 'pinnedNote'
         ])
         && data.id is string && data.id == channelId && isValidId(data.id)
         && data.householdId is string && data.householdId == householdId
@@ -144,7 +199,8 @@ service cloud.firestore {
         && data.lastMessageAt is timestamp
         && data.lastMessagePreview is string && data.lastMessagePreview.size() <= 160
         && data.lastSenderName is string && data.lastSenderName.size() <= 32
-        && data.isSystem is bool;
+        && data.isSystem is bool
+        && (!('pinnedNote' in data) || isValidPinnedNote(data.pinnedNote));
     }
 
     function isValidAttachmentMeta(att) {
@@ -152,12 +208,13 @@ service cloud.firestore {
         || (
           att is map
           && att.keys().hasAll(['id', 'originalName', 'mimeType', 'sizeBytes', 'isImage'])
-          && att.keys().hasOnly(['id', 'originalName', 'mimeType', 'sizeBytes', 'isImage'])
+          && att.keys().hasOnly(['id', 'originalName', 'mimeType', 'sizeBytes', 'isImage', 'chunkCount'])
           && att.id is string && isValidId(att.id)
           && att.originalName is string && att.originalName.size() >= 1 && att.originalName.size() <= 160
           && att.mimeType is string && att.mimeType.size() >= 3 && att.mimeType.size() <= 120
-          && att.sizeBytes is int && att.sizeBytes >= 0 && att.sizeBytes <= 700000
+          && att.sizeBytes is int && att.sizeBytes >= 0 && att.sizeBytes <= 15728640
           && att.isImage is bool
+          && (!('chunkCount' in att) || (att.chunkCount is int && att.chunkCount >= 0 && att.chunkCount <= 40))
         );
     }
 
@@ -170,7 +227,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'id', 'householdId', 'channelId', 'senderId', 'senderName',
           'senderTone', 'text', 'attachment', 'createdAt', 'updatedAt',
-          'editedAt', 'expiresAt'
+          'editedAt', 'expiresAt', 'replyTo', 'reactions'
         ])
         && data.id is string && data.id == messageId && isValidId(data.id)
         && data.householdId is string && data.householdId == householdId
@@ -184,7 +241,9 @@ service cloud.firestore {
         && data.createdAt is timestamp
         && data.updatedAt is timestamp
         && (data.editedAt == null || data.editedAt is timestamp)
-        && (data.expiresAt == null || (data.expiresAt is int && data.expiresAt > 0));
+        && (data.expiresAt == null || (data.expiresAt is int && data.expiresAt > 0))
+        && (!('replyTo' in data) || isValidReplyTo(data.replyTo))
+        && (!('reactions' in data) || isValidReactionsMap(data.reactions));
     }
 
     function isValidAttachmentDoc(data, householdId, attachmentId) {
@@ -194,7 +253,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'id', 'householdId', 'channelId', 'senderId', 'originalName',
-          'mimeType', 'sizeBytes', 'isImage', 'dataUrl', 'createdAt'
+          'mimeType', 'sizeBytes', 'isImage', 'dataUrl', 'chunkCount', 'createdAt'
         ])
         && data.id is string && data.id == attachmentId && isValidId(data.id)
         && data.householdId is string && data.householdId == householdId
@@ -202,9 +261,89 @@ service cloud.firestore {
         && data.senderId is string && isValidId(data.senderId)
         && data.originalName is string && data.originalName.size() >= 1 && data.originalName.size() <= 160
         && data.mimeType is string && data.mimeType.size() >= 3 && data.mimeType.size() <= 120
-        && data.sizeBytes is int && data.sizeBytes >= 0 && data.sizeBytes <= 700000
+        && data.sizeBytes is int && data.sizeBytes >= 0 && data.sizeBytes <= 15728640
         && data.isImage is bool
-        && data.dataUrl is string && data.dataUrl.size() >= 10 && data.dataUrl.size() <= 680000
+        && data.dataUrl is string
+        && (
+          (data.dataUrl.size() >= 10 && data.dataUrl.size() <= 680000)
+          || ('chunkCount' in data && data.chunkCount is int && data.chunkCount >= 1 && data.chunkCount <= 40 && data.dataUrl == '')
+        )
+        && (!('chunkCount' in data) || (data.chunkCount is int && data.chunkCount >= 0 && data.chunkCount <= 40))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAttachmentChunk(data, householdId, attachmentId) {
+      return data.keys().hasAll([
+          'index', 'attachmentId', 'householdId', 'channelId', 'senderId', 'dataBase64', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'index', 'attachmentId', 'householdId', 'channelId', 'senderId', 'dataBase64', 'createdAt'
+        ])
+        && data.index is int && data.index >= 0 && data.index < 40
+        && data.attachmentId is string && data.attachmentId == attachmentId && isValidId(data.attachmentId)
+        && data.householdId is string && data.householdId == householdId
+        && data.channelId is string && isValidId(data.channelId)
+        && data.senderId is string && isValidId(data.senderId)
+        && data.dataBase64 is string && data.dataBase64.size() >= 1 && data.dataBase64.size() <= 660000
+        && data.createdAt is timestamp;
+    }
+
+    function isValidCallParticipant(p) {
+      return p is map
+        && p.keys().hasAll(['memberId', 'memberName', 'memberTone', 'joinedAt', 'muted', 'cameraOff', 'screenSharing'])
+        && p.keys().hasOnly(['memberId', 'memberName', 'memberTone', 'joinedAt', 'muted', 'cameraOff', 'screenSharing'])
+        && p.memberId is string && isValidId(p.memberId)
+        && p.memberName is string && p.memberName.size() >= 1 && p.memberName.size() <= 32
+        && isValidTone(p.memberTone)
+        && p.joinedAt is int && p.joinedAt > 0
+        && p.muted is bool
+        && p.cameraOff is bool
+        && p.screenSharing is bool;
+    }
+
+    function isValidCallSession(data, householdId, channelId) {
+      return data.keys().hasAll([
+          'id', 'householdId', 'channelId', 'channelName', 'channelType',
+          'mode', 'startedById', 'startedByName', 'startedAt', 'participants', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'householdId', 'channelId', 'channelName', 'channelType',
+          'mode', 'startedById', 'startedByName', 'startedAt', 'lastHeartbeatAt',
+          'allowedMemberIds', 'participants', 'updatedAt'
+        ])
+        && data.id is string && data.id == channelId && isValidId(data.id)
+        && data.householdId is string && data.householdId == householdId
+        && data.channelId is string && data.channelId == channelId
+        && data.channelName is string && data.channelName.size() >= 1 && data.channelName.size() <= 64
+        && data.channelType in ['group', 'room', 'dm']
+        && data.mode in ['audio', 'video']
+        && data.startedById is string && isValidId(data.startedById)
+        && data.startedByName is string && data.startedByName.size() >= 1 && data.startedByName.size() <= 32
+        && data.startedAt is int && data.startedAt > 0
+        && (!('lastHeartbeatAt' in data) || (data.lastHeartbeatAt is int && data.lastHeartbeatAt > 0))
+        && (!('allowedMemberIds' in data) || isValidParticipantList(data.allowedMemberIds, data.channelType))
+        && data.participants is list
+        && data.participants.size() >= 0 && data.participants.size() <= 6
+        && (data.participants.size() == 0 || isValidCallParticipant(data.participants[0]))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCallSignal(data, householdId, channelId, signalId) {
+      return data.keys().hasAll([
+          'id', 'householdId', 'channelId', 'fromMemberId',
+          'toMemberId', 'kind', 'payloadJson', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'householdId', 'channelId', 'fromMemberId',
+          'toMemberId', 'kind', 'payloadJson', 'createdAt'
+        ])
+        && data.id is string && data.id == signalId && isValidId(data.id)
+        && data.householdId is string && data.householdId == householdId
+        && data.channelId is string && data.channelId == channelId
+        && data.fromMemberId is string && isValidId(data.fromMemberId)
+        && data.toMemberId is string && isValidId(data.toMemberId)
+        && data.kind in ['offer', 'answer', 'ice', 'renegotiate']
+        && data.payloadJson is string && data.payloadJson.size() >= 2 && data.payloadJson.size() <= 65000
         && data.createdAt is timestamp;
     }
 
@@ -281,7 +420,6 @@ service cloud.firestore {
           && incoming().lastSeenAt == request.time
           && incoming().updatedAt == request.time
           && (
-            // Branch 1: Atomic Owner Bootstrap during Household Creation
             (
               incoming().role == 'owner'
               && !exists(/databases/$(database)/documents/households/$(householdId))
@@ -290,7 +428,6 @@ service cloud.firestore {
               && incoming().joinProof == getAfter(/databases/$(database)/documents/households/$(householdId)).data.passcodeHash
             )
             ||
-            // Branch 2: Family Member Joining Existing Household with Verified Passcode Proof
             (
               incoming().role == 'member'
               && exists(/databases/$(database)/documents/households/$(householdId))
@@ -311,10 +448,8 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && incoming().lastSeenAt == request.time
           && (
-            // Action: Update own presence status
             incoming().diff(existing()).affectedKeys().hasOnly(['online', 'lastSeenAt', 'updatedAt'])
             ||
-            // Action: Update own display profile and presence
             incoming().diff(existing()).affectedKeys().hasOnly(['name', 'tone', 'online', 'lastSeenAt', 'updatedAt'])
           );
         allow delete: if isVerified()
@@ -323,16 +458,17 @@ service cloud.firestore {
           && (memberId == request.auth.uid || isHouseholdOwner(householdId));
       }
 
-      // 2b. Household Channels
+      // 2b. Household Channels (Strict DM participant isolation)
       match /channels/{channelId} {
         allow get: if isVerified()
           && isValidId(householdId)
           && isValidId(channelId)
-          && isHouseholdMember(householdId);
+          && isHouseholdMember(householdId)
+          && (resource.data.type != 'dm' || request.auth.uid in resource.data.participantIds);
         allow list: if isVerified()
           && isValidId(householdId)
-          && resource.data.householdId == householdId
-          && isHouseholdMember(householdId);
+          && isHouseholdMember(householdId)
+          && (resource.data.type in ['group', 'room'] || request.auth.uid in resource.data.participantIds);
         allow create: if isVerified()
           && isValidId(householdId)
           && isValidId(channelId)
@@ -351,6 +487,7 @@ service cloud.firestore {
           && isValidId(channelId)
           && isValidChannel(incoming(), householdId, channelId)
           && isHouseholdMember(householdId)
+          && (existing().type != 'dm' || request.auth.uid in existing().participantIds)
           && incoming().id == existing().id
           && incoming().householdId == existing().householdId
           && incoming().type == existing().type
@@ -360,35 +497,39 @@ service cloud.firestore {
           && incoming().participantIds == existing().participantIds
           && incoming().updatedAt == request.time
           && (
-            // Action: Latest message preview update
             (
               incoming().lastMessageAt == request.time
               && incoming().diff(existing()).affectedKeys().hasOnly(['lastMessageAt', 'lastMessagePreview', 'lastSenderName', 'updatedAt'])
             )
             ||
-            // Action: Room default TTL / description settings update
             (
               incoming().lastMessageAt == existing().lastMessageAt
               && incoming().diff(existing()).affectedKeys().hasOnly(['defaultTtlSeconds', 'description', 'updatedAt'])
+            )
+            ||
+            (
+              incoming().lastMessageAt == existing().lastMessageAt
+              && incoming().diff(existing()).affectedKeys().hasOnly(['pinnedNote', 'updatedAt'])
             )
           );
         allow delete: if isVerified()
           && isValidId(householdId)
           && isValidId(channelId)
           && isHouseholdMember(householdId)
+          && (existing().type != 'dm' || request.auth.uid in existing().participantIds)
           && existing().isSystem == false
           && (existing().createdBy == request.auth.uid || isHouseholdOwner(householdId));
       }
 
-      // 2c. Household Messages
+      // 2c. Household Messages (Query-safe list guard; strict channel access on get/write)
       match /messages/{messageId} {
         allow get: if isVerified()
           && isValidId(householdId)
           && isValidId(messageId)
-          && isHouseholdMember(householdId);
+          && isHouseholdMember(householdId)
+          && canAccessChannel(householdId, resource.data.channelId);
         allow list: if isVerified()
           && isValidId(householdId)
-          && resource.data.householdId == householdId
           && isHouseholdMember(householdId);
         allow create: if isVerified()
           && isValidId(householdId)
@@ -399,13 +540,13 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && incoming().editedAt == null
           && isHouseholdMember(householdId)
-          && exists(/databases/$(database)/documents/households/$(householdId)/channels/$(incoming().channelId));
+          && canAccessChannel(householdId, incoming().channelId);
         allow update: if isVerified()
           && isValidId(householdId)
           && isValidId(messageId)
           && isValidMessage(incoming(), householdId, messageId)
           && isHouseholdMember(householdId)
-          && existing().senderId == request.auth.uid
+          && canAccessChannel(householdId, existing().channelId)
           && incoming().id == existing().id
           && incoming().householdId == existing().householdId
           && incoming().channelId == existing().channelId
@@ -416,12 +557,24 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().expiresAt == existing().expiresAt
           && incoming().updatedAt == request.time
-          && incoming().editedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['text', 'editedAt', 'updatedAt']);
+          && (
+            (
+              existing().senderId == request.auth.uid
+              && incoming().editedAt == request.time
+              && incoming().diff(existing()).affectedKeys().hasOnly(['text', 'editedAt', 'updatedAt'])
+            )
+            ||
+            (
+              incoming().text == existing().text
+              && incoming().editedAt == existing().editedAt
+              && incoming().diff(existing()).affectedKeys().hasOnly(['reactions', 'updatedAt'])
+            )
+          );
         allow delete: if isVerified()
           && isValidId(householdId)
           && isValidId(messageId)
           && isHouseholdMember(householdId)
+          && canAccessChannel(householdId, existing().channelId)
           && (
             existing().senderId == request.auth.uid
             || isHouseholdOwner(householdId)
@@ -429,16 +582,14 @@ service cloud.firestore {
           );
       }
 
-      // 2d. Household Attachments (Separated Compressed Media Payloads)
+      // 2d. Household Attachments (Inline <= 480 KB or Chunked up to 15 MB)
       match /attachments/{attachmentId} {
         allow get: if isVerified()
           && isValidId(householdId)
           && isValidId(attachmentId)
-          && isHouseholdMember(householdId);
-        allow list: if isVerified()
-          && isValidId(householdId)
-          && resource.data.householdId == householdId
-          && isHouseholdMember(householdId);
+          && isHouseholdMember(householdId)
+          && canAccessChannel(householdId, resource.data.channelId);
+        allow list: if false;
         allow create: if isVerified()
           && isValidId(householdId)
           && isValidId(attachmentId)
@@ -446,16 +597,159 @@ service cloud.firestore {
           && incoming().senderId == request.auth.uid
           && incoming().createdAt == request.time
           && isHouseholdMember(householdId)
-          && exists(/databases/$(database)/documents/households/$(householdId)/channels/$(incoming().channelId));
+          && canAccessChannel(householdId, incoming().channelId);
         allow update: if false;
         allow delete: if isVerified()
           && isValidId(householdId)
           && isValidId(attachmentId)
           && isHouseholdMember(householdId)
+          && canAccessChannel(householdId, existing().channelId)
           && (existing().senderId == request.auth.uid || isHouseholdOwner(householdId));
+
+        match /chunks/{chunkIndex} {
+          allow get: if isVerified()
+            && isValidId(householdId)
+            && isValidId(attachmentId)
+            && isValidId(chunkIndex)
+            && isHouseholdMember(householdId)
+            && canAccessChannel(householdId, resource.data.channelId);
+          allow list: if isVerified()
+            && isValidId(householdId)
+            && isValidId(attachmentId)
+            && isHouseholdMember(householdId)
+            && exists(/databases/$(database)/documents/households/$(householdId)/attachments/$(attachmentId))
+            && canAccessChannel(
+              householdId,
+              get(/databases/$(database)/documents/households/$(householdId)/attachments/$(attachmentId)).data.channelId
+            );
+          allow create: if isVerified()
+            && isValidId(householdId)
+            && isValidId(attachmentId)
+            && isValidId(chunkIndex)
+            && isValidAttachmentChunk(incoming(), householdId, attachmentId)
+            && incoming().senderId == request.auth.uid
+            && incoming().createdAt == request.time
+            && isHouseholdMember(householdId)
+            && canAccessChannel(householdId, incoming().channelId);
+          allow update: if false;
+          allow delete: if isVerified()
+            && isValidId(householdId)
+            && isValidId(attachmentId)
+            && isValidId(chunkIndex)
+            && isHouseholdMember(householdId)
+            && canAccessChannel(householdId, existing().channelId)
+            && (existing().senderId == request.auth.uid || isHouseholdOwner(householdId));
+        }
       }
 
-      // 2e. Ephemeral Typing Indicators
+      // 2e. Active Voice & Video Call Sessions (1 per channel, max 6 participants, strict DM isolation)
+      match /calls/{channelId} {
+        allow get: if isVerified()
+          && isValidId(householdId)
+          && isValidId(channelId)
+          && isHouseholdMember(householdId)
+          && canAccessChannel(householdId, channelId);
+        allow list: if isVerified()
+          && isValidId(householdId)
+          && isHouseholdMember(householdId)
+          && (
+            resource.data.channelType in ['group', 'room']
+            || request.auth.uid in resource.data.allowedMemberIds
+          );
+        allow create: if isVerified()
+          && isValidId(householdId)
+          && isValidId(channelId)
+          && isValidCallSession(incoming(), householdId, channelId)
+          && incoming().startedById == request.auth.uid
+          && incoming().updatedAt == request.time
+          && isHouseholdMember(householdId)
+          && canAccessChannel(householdId, channelId)
+          && incoming().channelType == get(/databases/$(database)/documents/households/$(householdId)/channels/$(channelId)).data.type
+          && (
+            incoming().channelType != 'dm'
+            || !('allowedMemberIds' in incoming())
+            || (
+              request.auth.uid in incoming().allowedMemberIds
+              && incoming().allowedMemberIds == get(/databases/$(database)/documents/households/$(householdId)/channels/$(channelId)).data.participantIds
+            )
+          );
+        allow update: if isVerified()
+          && isValidId(householdId)
+          && isValidId(channelId)
+          && isValidCallSession(incoming(), householdId, channelId)
+          && isHouseholdMember(householdId)
+          && canAccessChannel(householdId, channelId)
+          && incoming().id == existing().id
+          && incoming().householdId == existing().householdId
+          && incoming().channelId == existing().channelId
+          && incoming().updatedAt == request.time
+          && (
+            (
+              incoming().startedById == existing().startedById
+              && incoming().startedAt == existing().startedAt
+              && (!('allowedMemberIds' in existing()) || incoming().allowedMemberIds == existing().allowedMemberIds)
+              && incoming().diff(existing()).affectedKeys().hasOnly(['participants', 'mode', 'lastHeartbeatAt', 'updatedAt'])
+            )
+            ||
+            (
+              existing().participants.size() == 0
+              && incoming().startedById == request.auth.uid
+              && incoming().channelType == get(/databases/$(database)/documents/households/$(householdId)/channels/$(channelId)).data.type
+              && (
+                incoming().channelType != 'dm'
+                || !('allowedMemberIds' in incoming())
+                || (
+                  request.auth.uid in incoming().allowedMemberIds
+                  && incoming().allowedMemberIds == get(/databases/$(database)/documents/households/$(householdId)/channels/$(channelId)).data.participantIds
+                )
+              )
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'channelName', 'channelType', 'mode', 'startedById', 'startedByName',
+                'startedAt', 'lastHeartbeatAt', 'allowedMemberIds', 'participants', 'updatedAt'
+              ])
+            )
+          );
+        allow delete: if isVerified()
+          && isValidId(householdId)
+          && isValidId(channelId)
+          && isHouseholdMember(householdId)
+          && canAccessChannel(householdId, channelId);
+
+        match /signals/{signalId} {
+          allow get: if isVerified()
+            && isValidId(householdId)
+            && isValidId(channelId)
+            && isValidId(signalId)
+            && isHouseholdMember(householdId)
+            && canAccessChannel(householdId, channelId)
+            && (resource.data.toMemberId == request.auth.uid || resource.data.fromMemberId == request.auth.uid);
+          allow list: if isVerified()
+            && isValidId(householdId)
+            && isValidId(channelId)
+            && isHouseholdMember(householdId)
+            && canAccessChannel(householdId, channelId)
+            && resource.data.toMemberId == request.auth.uid;
+          allow create: if isVerified()
+            && isValidId(householdId)
+            && isValidId(channelId)
+            && isValidId(signalId)
+            && isValidCallSignal(incoming(), householdId, channelId, signalId)
+            && incoming().fromMemberId == request.auth.uid
+            && incoming().createdAt == request.time
+            && isHouseholdMember(householdId)
+            && canAccessChannel(householdId, channelId);
+          allow update: if false;
+          allow delete: if isVerified()
+            && isValidId(householdId)
+            && isValidId(channelId)
+            && isValidId(signalId)
+            && isHouseholdMember(householdId)
+            && canAccessChannel(householdId, channelId)
+            && (existing().toMemberId == request.auth.uid || existing().fromMemberId == request.auth.uid);
+        }
+      }
+
+      // 2f. Ephemeral Typing Indicators
       match /typing/{memberId} {
         allow get: if isVerified()
           && isValidId(householdId)

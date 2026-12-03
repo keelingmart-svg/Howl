@@ -1,8 +1,100 @@
 import React from 'react';
-import {Check, Cpu, MonitorPlay, Moon, Sparkles, Sun, Trees, Volume2} from 'lucide-react';
+import {
+  Check,
+  Cpu,
+  Flame,
+  Monitor,
+  MonitorPlay,
+  Moon,
+  Palette,
+  Snowflake,
+  Sparkles,
+  Sun,
+  Sunrise,
+  Trees,
+  Volume2,
+  Zap,
+} from 'lucide-react';
 import {useTheme} from '../hooks/useTheme';
-import type {DatapadFaction, ThemePreset} from '../hooks/useTheme';
+import type {ColorMode, DatapadFaction, ThemePreset} from '../hooks/useTheme';
 import {GalacticGlyphs} from './DatapadChrome';
+
+interface ThemeOptionMeta {
+  id: ThemePreset;
+  name: string;
+  shortName: string;
+  tagline: string;
+  darkSwatches: [string, string, string];
+  lightSwatches: [string, string, string];
+}
+
+const PRESET_OPTIONS: ThemeOptionMeta[] = [
+  {
+    id: 'midnight-forest',
+    name: 'Midnight Forest',
+    shortName: 'Forest',
+    tagline: 'Deep charcoal and dark emerald with MTEurostyle typography.',
+    darkSwatches: ['#0E1311', '#151D1A', '#267A5B'],
+    lightSwatches: ['#FAF8F5', '#F2EFE9', '#2D5A47'],
+  },
+  {
+    id: 'nordic-frost',
+    name: 'Nordic Frost',
+    shortName: 'Frost',
+    tagline: 'Crisp glacial slate and arctic cyan built for clear readability.',
+    darkSwatches: ['#0B1218', '#121D26', '#3697C4'],
+    lightSwatches: ['#F4F7FA', '#E7EEF5', '#1D6E96'],
+  },
+  {
+    id: 'warm-hearth',
+    name: 'Warm Hearth',
+    shortName: 'Hearth',
+    tagline: 'Cozy sandstone, cedar shadows, and warm terracotta accents.',
+    darkSwatches: ['#14100E', '#1D1714', '#D97245'],
+    lightSwatches: ['#FAF6F1', '#F2EAE1', '#B8542C'],
+  },
+  {
+    id: 'obsidian-oled',
+    name: 'Obsidian OLED',
+    shortName: 'OLED',
+    tagline: 'True pitch-black OLED canvas with sharp electric indigo.',
+    darkSwatches: ['#000000', '#0A0B0E', '#6778FF'],
+    lightSwatches: ['#F7F8FA', '#ECEEF3', '#4353D8'],
+  },
+  {
+    id: 'sunset-orchard',
+    name: 'Sunset Orchard',
+    shortName: 'Orchard',
+    tagline: 'Plum twilight surfaces paired with warm rose-coral highlights.',
+    darkSwatches: ['#141016', '#1D1720', '#DB6980'],
+    lightSwatches: ['#FBF6F3', '#F3E9E6', '#B3455C'],
+  },
+  {
+    id: 'datapad',
+    name: 'Datapad',
+    shortName: 'Datapad',
+    tagline: 'Tactile hardware frame with optional Aurebesh, scanlines, and audio chirps.',
+    darkSwatches: ['#0B0F13', '#1B526B', '#DF891E'],
+    lightSwatches: ['#EDF2F5', '#1E5C78', '#B56812'],
+  },
+];
+
+function renderPresetIcon(id: ThemePreset, className = 'w-4 h-4 text-accent-ink shrink-0') {
+  switch (id) {
+    case 'midnight-forest':
+      return <Trees className={className} />;
+    case 'nordic-frost':
+      return <Snowflake className={className} />;
+    case 'warm-hearth':
+      return <Flame className={className} />;
+    case 'obsidian-oled':
+      return <Zap className={className} />;
+    case 'sunset-orchard':
+      return <Sunrise className={className} />;
+    case 'datapad':
+      return <Cpu className={className} />;
+  }
+}
 
 interface CompactThemeBarProps {
   showLabels?: boolean;
@@ -12,8 +104,10 @@ export const CompactThemeBar: React.FC<CompactThemeBarProps> = ({showLabels = tr
   const {
     preset,
     mode,
+    resolvedMode,
     datapadGlyphs,
     setPreset,
+    setMode,
     toggleMode,
     setDatapadGlyphs,
     playCue,
@@ -21,51 +115,50 @@ export const CompactThemeBar: React.FC<CompactThemeBarProps> = ({showLabels = tr
 
   return (
     <div className="flex flex-wrap items-center gap-1.5">
-      <div
-        role="group"
-        aria-label="Theme preset"
-        className="inline-flex items-center p-1 theme-control bg-subtle border border-edge"
-      >
-        <button
-          type="button"
-          onClick={() => setPreset('midnight-forest')}
-          className={`min-h-[36px] px-2.5 theme-control text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
-            preset === 'midnight-forest'
-              ? 'bg-surface text-ink shadow-xs'
-              : 'text-muted hover:text-ink'
-          }`}
-        >
-          <Trees className="w-3.5 h-3.5 text-accent-ink shrink-0" />
-          {showLabels && <span>Midnight Forest</span>}
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            setPreset('datapad');
-            playCue('tap', true);
+      <label className="inline-flex items-center gap-1.5 min-h-[44px] px-2.5 theme-control bg-surface border border-edge text-xs font-medium text-ink">
+        <Palette className="w-3.5 h-3.5 text-accent-ink shrink-0" />
+        {showLabels && <span className="sr-only">Theme</span>}
+        <select
+          aria-label="Theme preset"
+          value={preset}
+          onChange={(e) => {
+            const next = e.target.value as ThemePreset;
+            setPreset(next);
+            if (next === 'datapad') {
+              playCue('tap', true);
+            }
           }}
-          className={`min-h-[36px] px-2.5 theme-control text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
-            preset === 'datapad'
-              ? 'bg-surface text-ink shadow-xs'
-              : 'text-muted hover:text-ink'
-          }`}
+          className="bg-transparent text-xs font-medium text-ink focus:outline-none pr-1 cursor-pointer"
         >
-          <Cpu className="w-3.5 h-3.5 text-accent-ink shrink-0" />
-          {showLabels && <span>Datapad</span>}
-        </button>
-      </div>
+          {PRESET_OPTIONS.map((opt) => (
+            <option key={opt.id} value={opt.id} className="bg-surface text-ink">
+              {opt.name}
+            </option>
+          ))}
+        </select>
+      </label>
 
       <button
         type="button"
         onClick={() => {
-          toggleMode();
+          if (mode === 'system') {
+            setMode(resolvedMode === 'dark' ? 'light' : 'dark');
+          } else {
+            toggleMode();
+          }
           playCue('tap');
         }}
-        aria-label={mode === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
-        title={mode === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+        aria-label={resolvedMode === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+        title={
+          mode === 'system'
+            ? `Auto (${resolvedMode}) — tap to toggle`
+            : resolvedMode === 'dark'
+              ? 'Switch to light mode'
+              : 'Switch to dark mode'
+        }
         className="min-h-[44px] min-w-[44px] theme-control bg-surface border border-edge text-ink hover:bg-subtle flex items-center justify-center transition-colors shrink-0"
       >
-        {mode === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+        {resolvedMode === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
       </button>
 
       {preset === 'datapad' && (
@@ -89,32 +182,6 @@ export const CompactThemeBar: React.FC<CompactThemeBarProps> = ({showLabels = tr
     </div>
   );
 };
-
-interface ThemeOptionMeta {
-  id: ThemePreset;
-  name: string;
-  tagline: string;
-  darkSwatches: [string, string, string];
-  lightSwatches: [string, string, string];
-}
-
-const PRESET_OPTIONS: ThemeOptionMeta[] = [
-  {
-    id: 'midnight-forest',
-    name: 'Midnight Forest',
-    tagline: 'Deep charcoal and dark emerald with soft editorial serif headings.',
-    darkSwatches: ['#0E1311', '#151D1A', '#267A5B'],
-    lightSwatches: ['#FAF8F5', '#F2EFE9', '#2D5A47'],
-  },
-  {
-    id: 'datapad',
-    name: 'Datapad',
-    tagline:
-      'Modeled after The Datapad Project — MTEurostyle type, optional amber Aurebesh script, custom color themes, and synthesized chirps.',
-    darkSwatches: ['#0B0F13', '#1B526B', '#DF891E'],
-    lightSwatches: ['#EDF2F5', '#1E5C78', '#B56812'],
-  },
-];
 
 interface PaletteOptionMeta {
   id: DatapadFaction;
@@ -204,10 +271,17 @@ const HardwareToggleCard: React.FC<HardwareToggleProps> = ({
   </div>
 );
 
+const MODE_OPTIONS: {id: ColorMode; label: string; icon: React.ReactNode}[] = [
+  {id: 'system', label: 'System', icon: <Monitor className="w-3.5 h-3.5 sm:w-4 sm:h-4" />},
+  {id: 'dark', label: 'Dark', icon: <Moon className="w-3.5 h-3.5 sm:w-4 sm:h-4" />},
+  {id: 'light', label: 'Light', icon: <Sun className="w-3.5 h-3.5 sm:w-4 sm:h-4" />},
+];
+
 export const AppearanceSection: React.FC = () => {
   const {
     preset,
     mode,
+    resolvedMode,
     datapadFaction,
     datapadGlyphs,
     datapadAurebeshColor,
@@ -236,49 +310,44 @@ export const AppearanceSection: React.FC = () => {
           </div>
           <p className="mt-0.5 text-xs sm:text-sm text-muted">
             Personalize Howl on this device only.
+            {mode === 'system' && (
+              <span className="ml-1 text-accent-ink">
+                Following device ({resolvedMode === 'dark' ? 'Dark' : 'Light'}).
+              </span>
+            )}
           </p>
         </div>
 
-        {/* Light / Dark Segmented Control */}
+        {/* System / Dark / Light Segmented Control */}
         <div
           role="group"
           aria-label="Color mode"
           className="inline-flex items-center p-1 theme-control bg-subtle border border-edge shrink-0"
         >
-          <button
-            type="button"
-            onClick={() => {
-              setMode('dark');
-              playCue('tap');
-            }}
-            className={`min-h-[38px] px-3 theme-control text-xs sm:text-sm font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
-              mode === 'dark' ? 'bg-surface text-ink shadow-xs' : 'text-muted hover:text-ink'
-            }`}
-          >
-            <Moon className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-            <span>Dark</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setMode('light');
-              playCue('tap');
-            }}
-            className={`min-h-[38px] px-3 theme-control text-xs sm:text-sm font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
-              mode === 'light' ? 'bg-surface text-ink shadow-xs' : 'text-muted hover:text-ink'
-            }`}
-          >
-            <Sun className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-            <span>Light</span>
-          </button>
+          {MODE_OPTIONS.map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              onClick={() => {
+                setMode(opt.id);
+                playCue('tap');
+              }}
+              className={`min-h-[38px] px-2.5 sm:px-3 theme-control text-xs sm:text-sm font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                mode === opt.id ? 'bg-surface text-ink shadow-xs' : 'text-muted hover:text-ink'
+              }`}
+            >
+              {opt.icon}
+              <span>{opt.label}</span>
+            </button>
+          ))}
         </div>
       </div>
 
-      {/* Main Theme Preset Cards */}
-      <div className="grid grid-cols-2 gap-2.5 sm:gap-4">
+      {/* Main Theme Preset Cards (6 Themes: 2 cols mobile / 3 cols desktop) */}
+      <div className="grid grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-3.5">
         {PRESET_OPTIONS.map((opt) => {
           const active = preset === opt.id;
-          const swatches = mode === 'dark' ? opt.darkSwatches : opt.lightSwatches;
+          const swatches = resolvedMode === 'dark' ? opt.darkSwatches : opt.lightSwatches;
           return (
             <button
               key={opt.id}
@@ -298,12 +367,8 @@ export const AppearanceSection: React.FC = () => {
               <div>
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
-                    {opt.id === 'midnight-forest' ? (
-                      <Trees className="w-4 h-4 text-accent-ink shrink-0" />
-                    ) : (
-                      <Cpu className="w-4 h-4 text-accent-ink shrink-0" />
-                    )}
-                    <span className="font-display text-sm sm:text-lg font-semibold text-ink truncate">
+                    {renderPresetIcon(opt.id)}
+                    <span className="font-display text-sm sm:text-base font-semibold text-ink truncate">
                       {opt.name}
                     </span>
                   </div>
@@ -369,7 +434,8 @@ export const AppearanceSection: React.FC = () => {
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3">
               {PALETTE_OPTIONS.map((palette) => {
                 const active = datapadFaction === palette.id;
-                const swatches = mode === 'dark' ? palette.darkSwatches : palette.lightSwatches;
+                const swatches =
+                  resolvedMode === 'dark' ? palette.darkSwatches : palette.lightSwatches;
                 return (
                   <button
                     key={palette.id}
