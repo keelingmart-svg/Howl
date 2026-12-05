@@ -68,12 +68,17 @@ import {
 } from './lib/connectionMode';
 import {downloadAttachmentFile} from './lib/download';
 import {
+  canAndroidDrawOverlays,
   dispatchSystemNotification,
   getNotificationPermissionState,
   getNotificationPrefs,
+  isAndroidBatteryUnrestricted,
   playNotificationChime,
+  requestAndroidBatteryUnrestricted,
+  requestAndroidOverlayPermission,
   requestNotificationPermission,
   saveNotificationPrefs,
+  setAndroidBackgroundCallService,
 } from './lib/notifications';
 import type {NotificationPermissionState, NotificationPrefs} from './lib/notifications';
 import {detectNativeRuntime, getServerBaseUrl, resolveWsUrl} from './lib/serverEndpoint';
@@ -120,6 +125,7 @@ function getInitialSection(): ActiveSection {
 
 const CLOUD_SESSION_KEY = 'howl_cloud_session_v1';
 const HOME_SESSION_KEY = 'howl_home_session_v1';
+const OVERLAY_PROMPT_DISMISSED_KEY = 'howl_overlay_prompt_dismissed_v1';
 
 interface CachedHomeSession {
   token: string;
@@ -291,6 +297,69 @@ export default function App() {
   const isAuthenticated = isCloudMode
     ? Boolean(cloudSession && currentMember)
     : Boolean(token && currentMember);
+
+  const [androidCallReadiness, setAndroidCallReadiness] = useState<{
+    needsOverlay: boolean;
+    needsBattery: boolean;
+  }>({needsOverlay: false, needsBattery: false});
+
+  // Keep Android quiet background call listener active while signed in so calls pop up over other apps & when screen is off
+  useEffect(() => {
+    setAndroidBackgroundCallService(isAuthenticated);
+  }, [isAuthenticated]);
+
+  // One-time prompt for Android "Display over other apps" + unrestricted background battery for screen-off calls
+  useEffect(() => {
+    if (!isAuthenticated) {
+      setAndroidCallReadiness({needsOverlay: false, needsBattery: false});
+      return;
+    }
+    const {isNativeAndroid} = detectNativeRuntime();
+    if (!isNativeAndroid || typeof window.HowlAndroid?.canDrawOverlays !== 'function') {
+      setAndroidCallReadiness({needsOverlay: false, needsBattery: false});
+      return;
+    }
+
+    const syncReadinessStatus = () => {
+      let dismissed = false;
+      try {
+        dismissed = localStorage.getItem(OVERLAY_PROMPT_DISMISSED_KEY) === '1';
+      } catch {
+        // Ignore storage read errors
+      }
+      if (dismissed) {
+        setAndroidCallReadiness({needsOverlay: false, needsBattery: false});
+        return;
+      }
+      const needsOverlay = !canAndroidDrawOverlays();
+      const needsBattery =
+        typeof window.HowlAndroid?.isIgnoringBatteryOptimizations === 'function' &&
+        !isAndroidBatteryUnrestricted();
+      setAndroidCallReadiness({needsOverlay, needsBattery});
+    };
+
+    syncReadinessStatus();
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        syncReadinessStatus();
+      }
+    };
+    window.addEventListener('focus', syncReadinessStatus);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('focus', syncReadinessStatus);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [isAuthenticated]);
+
+  const dismissAndroidOverlayPrompt = useCallback(() => {
+    try {
+      localStorage.setItem(OVERLAY_PROMPT_DISMISSED_KEY, '1');
+    } catch {
+      // Ignore storage write errors
+    }
+    setAndroidCallReadiness({needsOverlay: false, needsBattery: false});
+  }, []);
 
   useEffect(() => {
     activeChannelRef.current = activeChannelId;
@@ -2020,6 +2089,54 @@ export default function App() {
         connectionMode={connectionMode}
       />
 
+      {(androidCallReadiness.needsOverlay || androidCallReadiness.needsBattery) && (
+        <div
+          role="region"
+          aria-label="Background and screen-off call setup"
+          className="shrink-0 z-30 bg-surface border-b border-edge px-3 sm:px-5 py-2.5 flex flex-wrap items-center justify-between gap-2.5"
+        >
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+            <div className="w-8 h-8 theme-control bg-accent-soft text-accent-ink flex items-center justify-center shrink-0">
+              <Phone className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <p className="text-xs font-semibold text-ink">
+                {androidCallReadiness.needsOverlay
+                  ? 'Show incoming calls over other apps & lock screen'
+                  : 'Keep incoming calls awake when screen is off'}
+              </p>
+              <p className="text-[11px] text-muted">
+                {androidCallReadiness.needsOverlay
+                  ? 'Allow once so Howl opens the full calling screen directly while you use other apps or from the lock screen.'
+                  : 'Allow unrestricted background battery so Android does not sleep the call listener when your screen turns off.'}
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={dismissAndroidOverlayPrompt}
+              className="min-h-[36px] px-2.5 theme-control bg-subtle border border-edge text-xs font-medium text-muted hover:text-ink transition-colors"
+            >
+              Not now
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (androidCallReadiness.needsOverlay) {
+                  requestAndroidOverlayPermission();
+                } else {
+                  requestAndroidBatteryUnrestricted();
+                }
+              }}
+              className="min-h-[36px] px-3 theme-control bg-accent hover:bg-accent-hover text-on-accent text-xs font-semibold transition-colors"
+            >
+              Allow
+            </button>
+          </div>
+        </div>
+      )}
+
       <CallOverlay
         currentMember={currentMember}
         members={members}
@@ -2027,6 +2144,7 @@ export default function App() {
         currentCall={callManager.currentCall}
         incomingCall={callManager.incomingCall}
         isIncomingModalHidden={callManager.isIncomingModalHidden}
+        isJoiningCall={callManager.isJoiningCall}
         isMinimized={callManager.isMinimized}
         callStartedAt={callManager.callStartedAt}
         localStream={callManager.localStream}
@@ -2459,6 +2577,10 @@ export default function App() {
                   uploadProgress={uploadProgress}
                   activeCall={callManager.activeCallsByChannel[activeChannel.id] || null}
                   isInThisCall={callManager.currentCallChannelId === activeChannel.id}
+                  callCooldownActive={
+                    callManager.isChannelInCallCooldown(activeChannel.id) ||
+                    callManager.isJoiningCall
+                  }
                   onStartCall={(mode) => void callManager.startOrJoinCall(activeChannel, mode)}
                   onOpenActiveCall={() => callManager.setIsMinimized(false)}
                   onResolveCloudAttachment={

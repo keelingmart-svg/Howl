@@ -58,6 +58,20 @@ if (fs.existsSync(manifestPath)) {
     );
   }
 
+  if (!manifest.includes('android:showWhenLocked')) {
+    manifest = manifest.replace(
+      '<activity',
+      '<activity\n            android:showWhenLocked="true"',
+    );
+  }
+
+  if (!manifest.includes('android:turnScreenOn')) {
+    manifest = manifest.replace(
+      '<activity',
+      '<activity\n            android:turnScreenOn="true"',
+    );
+  }
+
   const requiredPermissions = [
     '<uses-permission android:name="android.permission.INTERNET" />',
     '<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />',
@@ -68,6 +82,10 @@ if (fs.existsSync(manifestPath)) {
     '<uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />',
     '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />',
     '<uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />',
+    '<uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />',
+    '<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />',
+    '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />',
+    '<uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />',
     '<uses-permission android:name="android.permission.WAKE_LOCK" />',
     '<uses-permission android:name="android.permission.VIBRATE" />',
     '<uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />',
@@ -79,8 +97,26 @@ if (fs.existsSync(manifestPath)) {
     }
   }
 
+  const receiverDecl =
+    '<receiver android:name=".CallActionReceiver" android:exported="false" />';
+  if (!manifest.includes('CallActionReceiver')) {
+    manifest = manifest.replace('</application>', `        ${receiverDecl}\n    </application>`);
+  }
+
+  const bgServiceDecl = `<service
+            android:name=".HowlBackgroundService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keep family call signaling active while Howl is in background" />
+        </service>`;
+  if (!manifest.includes('HowlBackgroundService')) {
+    manifest = manifest.replace('</application>', `        ${bgServiceDecl}\n    </application>`);
+  }
+
   fs.writeFileSync(manifestPath, manifest, 'utf-8');
-  console.log('Updated AndroidManifest.xml with Camera, Microphone, Notifications, adjustNothing, and Home Wi-Fi permissions.');
+  console.log('Updated AndroidManifest.xml with Camera, Microphone, Notifications, Overlay, Background Call Service, CallActionReceiver, adjustNothing, and Home Wi-Fi permissions.');
 }
 
 // 2. Copy Howl howling-wolf PNG icons into Android mipmap launcher folders
@@ -139,6 +175,7 @@ if (fs.existsSync(path.dirname(mainActivityPath))) {
 
 import android.Manifest;
 import android.app.DownloadManager;
+import android.app.KeyguardManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -147,9 +184,15 @@ import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.media.AudioAttributes;
+import android.media.AudioManager;
 import android.media.MediaScannerConnection;
+import android.media.Ringtone;
+import android.media.RingtoneManager;
+import android.media.ToneGenerator;
 import android.net.ConnectivityManager;
 import android.net.LinkAddress;
 import android.net.LinkProperties;
@@ -160,7 +203,14 @@ import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.os.VibratorManager;
 import android.provider.MediaStore;
+import android.provider.Settings;
 import android.util.Base64;
 import android.view.View;
 import android.view.ViewGroup;
@@ -211,28 +261,69 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 public class MainActivity extends BridgeActivity {
-  private static final String CHANNEL_ID = "howl_messages";
-  private static final String CALL_CHANNEL_ID = "howl_calls_v2";
-  private static final String EXTRA_CHANNEL_ID = "howl_channel_id";
-  private static final String EXTRA_CALL_ACTION = "howl_call_action";
-  private static final String EXTRA_CALL_MODE = "howl_call_mode";
-  private static final int CALL_NOTIFICATION_ID = 9001;
+  static final String CHANNEL_ID = "howl_messages";
+  static final String CALL_CHANNEL_ID = "howl_call_alerts_v2";
+  static final String EXTRA_CHANNEL_ID = "howl_channel_id";
+  static final String EXTRA_CALL_ACTION = "howl_call_action";
+  static final String EXTRA_CALL_MODE = "howl_call_mode";
+  static final String ACTION_DECLINE_CALL = "com.howl.homemessenger.ACTION_DECLINE_CALL";
+  static final int CALL_NOTIFICATION_ID = 9001;
   private static final int REQ_POST_NOTIFICATIONS = 1001;
   private static final int REQ_RECORD_AUDIO = 1002;
   private static final int REQ_WEBRTC_MEDIA = 1003;
+  private static final String PREFS_NAME = "howl_native_prefs";
+  private static final String KEY_REQUESTED_NOTIF = "requested_post_notifications_v1";
+  private static final long[] RING_VIBRATION_PATTERN = new long[]{0, 400, 300, 400, 1000};
+
+  private static volatile MainActivity activeInstance = null;
+  private static volatile String pendingCallActionJson = "";
 
   private final AtomicInteger notificationIdCounter = new AtomicInteger(100);
   private final ExecutorService httpExecutor = Executors.newFixedThreadPool(4);
+  private final Handler mainHandler = new Handler(Looper.getMainLooper());
   private volatile String pendingChannelId = "";
-  private volatile String pendingCallActionJson = "";
   private PermissionRequest pendingWebRtcPermissionRequest = null;
   private boolean imeWasVisible = false;
   private int lastImeBottom = 0;
 
+  private Ringtone activeRingtone = null;
+  private ToneGenerator fallbackToneGenerator = null;
+  private Runnable ringFallbackLoop = null;
+  private boolean isRingingLocally = false;
+  private volatile boolean isActivityForeground = false;
+  private volatile boolean backgroundServiceEnabled = false;
+  private PowerManager.WakeLock callWakeLock = null;
+
+  static void handleDeclineFromReceiver(Context context, String channelId, String mode) {
+    try {
+      NotificationManagerCompat.from(context).cancel(CALL_NOTIFICATION_ID);
+    } catch (Throwable ignored) {}
+
+    String cleanCh = channelId == null ? "" : channelId.trim();
+    String cleanMode = "video".equals(mode) ? "video" : "audio";
+    try {
+      JSONObject payload = new JSONObject();
+      payload.put("action", "decline");
+      payload.put("channelId", cleanCh);
+      payload.put("mode", cleanMode);
+      pendingCallActionJson = payload.toString();
+    } catch (Throwable ignored) {}
+
+    MainActivity instance = activeInstance;
+    if (instance != null && !instance.isFinishing() && !instance.isDestroyed()) {
+      instance.runOnUiThread(() -> {
+        instance.stopNativeRingtoneInternal();
+        instance.notifyWebOfPendingChannel();
+      });
+    }
+  }
+
   @Override
   public void onCreate(Bundle savedInstanceState) {
     super.onCreate(savedInstanceState);
+    activeInstance = this;
     createNotificationChannel();
+    requestPostNotificationsOnceIfNeeded();
     captureChannelFromIntent(getIntent());
     configureSystemBars();
     neutralizeCapacitorInsets();
@@ -241,6 +332,20 @@ public class MainActivity extends BridgeActivity {
 
   @Override
   public void onDestroy() {
+    isActivityForeground = false;
+    stopNativeRingtoneInternal();
+    try {
+      if (callWakeLock != null && callWakeLock.isHeld()) {
+        callWakeLock.release();
+      }
+      callWakeLock = null;
+    } catch (Throwable ignored) {}
+    try {
+      stopService(new Intent(this, HowlBackgroundService.class));
+    } catch (Throwable ignored) {}
+    if (activeInstance == this) {
+      activeInstance = null;
+    }
     httpExecutor.shutdownNow();
     super.onDestroy();
   }
@@ -256,6 +361,11 @@ public class MainActivity extends BridgeActivity {
   @Override
   public void onResume() {
     super.onResume();
+    isActivityForeground = true;
+    // Never leave a pop-down call notification visible once the app / calling screen is in front
+    try {
+      NotificationManagerCompat.from(this).cancel(CALL_NOTIFICATION_ID);
+    } catch (Throwable ignored) {}
     neutralizeCapacitorInsets();
     if (!imeWasVisible) {
       hideNavigationBar();
@@ -264,11 +374,254 @@ public class MainActivity extends BridgeActivity {
   }
 
   @Override
+  public void onPause() {
+    isActivityForeground = false;
+    super.onPause();
+    keepWebViewAliveInBackground();
+  }
+
+  @Override
+  public void onStop() {
+    isActivityForeground = false;
+    super.onStop();
+    keepWebViewAliveInBackground();
+  }
+
+  private void keepWebViewAliveInBackground() {
+    if (!backgroundServiceEnabled || isFinishing() || isDestroyed()) return;
+    try {
+      if (getBridge() != null) {
+        WebView webView = getBridge().getWebView();
+        if (webView != null) {
+          webView.onResume();
+          webView.resumeTimers();
+        }
+      }
+    } catch (Throwable ignored) {}
+  }
+
+  private boolean hasOverlayPermissionInternal() {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+      return true;
+    }
+    try {
+      return Settings.canDrawOverlays(this);
+    } catch (Throwable ignored) {
+      return false;
+    }
+  }
+
+  private boolean isIgnoringBatteryOptimizationsInternal() {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+      return true;
+    }
+    try {
+      PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+      return pm == null || pm.isIgnoringBatteryOptimizations(getPackageName());
+    } catch (Throwable ignored) {
+      return true;
+    }
+  }
+
+  @SuppressWarnings("deprecation")
+  private void applyShowOnLockScreenFlags(boolean active) {
+    if (isFinishing() || isDestroyed()) return;
+    try {
+      if (active) {
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+          setShowWhenLocked(true);
+          setTurnScreenOn(true);
+        } else {
+          getWindow().addFlags(
+              WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
+                  | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+          );
+        }
+      } else {
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+          setShowWhenLocked(false);
+          setTurnScreenOn(false);
+        } else {
+          getWindow().clearFlags(
+              WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
+                  | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+          );
+        }
+      }
+    } catch (Throwable ignored) {}
+  }
+
+  @SuppressWarnings("deprecation")
+  private void acquireCallScreenWakeLock() {
+    try {
+      PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+      if (pm == null) return;
+      if (callWakeLock != null && callWakeLock.isHeld()) {
+        callWakeLock.release();
+      }
+      callWakeLock = pm.newWakeLock(
+          PowerManager.SCREEN_BRIGHT_WAKE_LOCK
+              | PowerManager.ACQUIRE_CAUSES_WAKEUP
+              | PowerManager.ON_AFTER_RELEASE,
+          "Howl:IncomingCallWakeLock"
+      );
+      callWakeLock.setReferenceCounted(false);
+      callWakeLock.acquire(15000L);
+    } catch (Throwable ignored) {}
+  }
+
+  private boolean isDeviceLockedOrScreenOff() {
+    try {
+      PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+      if (pm != null && !pm.isInteractive()) {
+        return true;
+      }
+      KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+      if (km != null && km.isKeyguardLocked()) {
+        return true;
+      }
+    } catch (Throwable ignored) {}
+    return false;
+  }
+
+  @Override
   public void onWindowFocusChanged(boolean hasFocus) {
     super.onWindowFocusChanged(hasFocus);
     if (hasFocus && !imeWasVisible) {
       hideNavigationBar();
     }
+  }
+
+  private void requestPostNotificationsOnceIfNeeded() {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return;
+    if (hasNotificationPermission()) return;
+    try {
+      SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+      if (prefs.getBoolean(KEY_REQUESTED_NOTIF, false)) return;
+      prefs.edit().putBoolean(KEY_REQUESTED_NOTIF, true).apply();
+      ActivityCompat.requestPermissions(
+          this,
+          new String[]{Manifest.permission.POST_NOTIFICATIONS},
+          REQ_POST_NOTIFICATIONS
+      );
+    } catch (Throwable ignored) {}
+  }
+
+  private Vibrator getDeviceVibrator() {
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        VibratorManager vm = (VibratorManager) getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
+        if (vm != null) return vm.getDefaultVibrator();
+      }
+      return (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+    } catch (Throwable ignored) {
+      return null;
+    }
+  }
+
+  private void startNativeRingtoneInternal() {
+    if (isFinishing() || isDestroyed()) return;
+    if (isRingingLocally) return;
+    isRingingLocally = true;
+
+    // 1) Repeating vibration waveform [0, 400, 300, 400, 1000]
+    try {
+      Vibrator vibrator = getDeviceVibrator();
+      if (vibrator != null && vibrator.hasVibrator()) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          vibrator.vibrate(VibrationEffect.createWaveform(RING_VIBRATION_PATTERN, 0));
+        } else {
+          vibrator.vibrate(RING_VIBRATION_PATTERN, 0);
+        }
+      }
+    } catch (Throwable ignored) {}
+
+    // 2) Looping system ringtone (RingtoneManager.TYPE_RINGTONE + USAGE_NOTIFICATION_RINGTONE)
+    boolean startedRingtone = false;
+    try {
+      Uri ringUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+      if (ringUri != null) {
+        Ringtone ringtone = RingtoneManager.getRingtone(getApplicationContext(), ringUri);
+        if (ringtone != null) {
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            ringtone.setAudioAttributes(
+                new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+            );
+          }
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            ringtone.setLooping(true);
+          }
+          ringtone.play();
+          activeRingtone = ringtone;
+          startedRingtone = true;
+          if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+            ringFallbackLoop = new Runnable() {
+              @Override
+              public void run() {
+                if (!isRingingLocally || activeRingtone == null) return;
+                try {
+                  if (!activeRingtone.isPlaying()) {
+                    activeRingtone.play();
+                  }
+                } catch (Throwable ignored) {}
+                mainHandler.postDelayed(this, 2200);
+              }
+            };
+            mainHandler.postDelayed(ringFallbackLoop, 2200);
+          }
+        }
+      }
+    } catch (Throwable ignored) {}
+
+    // 3) Fallback to ToneGenerator(STREAM_RING) if system ringtone could not start
+    if (!startedRingtone) {
+      try {
+        fallbackToneGenerator = new ToneGenerator(AudioManager.STREAM_RING, 85);
+        ringFallbackLoop = new Runnable() {
+          @Override
+          public void run() {
+            if (!isRingingLocally || fallbackToneGenerator == null) return;
+            try {
+              fallbackToneGenerator.startTone(ToneGenerator.TONE_SUP_RINGTONE, 900);
+            } catch (Throwable ignored) {}
+            mainHandler.postDelayed(this, 2100);
+          }
+        };
+        mainHandler.post(ringFallbackLoop);
+      } catch (Throwable ignored) {}
+    }
+  }
+
+  private void stopNativeRingtoneInternal() {
+    isRingingLocally = false;
+    if (ringFallbackLoop != null) {
+      mainHandler.removeCallbacks(ringFallbackLoop);
+      ringFallbackLoop = null;
+    }
+    if (activeRingtone != null) {
+      try {
+        activeRingtone.stop();
+      } catch (Throwable ignored) {}
+      activeRingtone = null;
+    }
+    if (fallbackToneGenerator != null) {
+      try {
+        fallbackToneGenerator.stopTone();
+        fallbackToneGenerator.release();
+      } catch (Throwable ignored) {}
+      fallbackToneGenerator = null;
+    }
+    try {
+      Vibrator vibrator = getDeviceVibrator();
+      if (vibrator != null) {
+        vibrator.cancel();
+      }
+    } catch (Throwable ignored) {}
   }
 
   private void createNotificationChannel() {
@@ -288,20 +641,18 @@ public class MainActivity extends BridgeActivity {
             "Howl Incoming Calls",
             NotificationManager.IMPORTANCE_HIGH
         );
-        callChannel.setDescription("Ongoing ringing alerts with Answer and Decline buttons for incoming voice and video calls");
+        callChannel.setDescription("High-priority heads-up alerts with Answer and Decline buttons for incoming voice and video calls");
         callChannel.enableVibration(true);
-        callChannel.setVibrationPattern(new long[]{0, 450, 250, 450, 250, 450});
+        callChannel.setVibrationPattern(RING_VIBRATION_PATTERN);
         callChannel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
         try {
           callChannel.setBypassDnd(true);
         } catch (Throwable ignored) {}
-        android.media.AudioAttributes callAudioAttrs = new android.media.AudioAttributes.Builder()
-            .setUsage(android.media.AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
-            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
+        AudioAttributes callAudioAttrs = new AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
             .build();
-        android.net.Uri ringtoneUri = android.media.RingtoneManager.getDefaultUri(
-            android.media.RingtoneManager.TYPE_RINGTONE
-        );
+        Uri ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
         if (ringtoneUri != null) {
           callChannel.setSound(ringtoneUri, callAudioAttrs);
         }
@@ -320,6 +671,9 @@ public class MainActivity extends BridgeActivity {
       String cleanAction = callAction.trim();
       String cleanCh = chId == null ? "" : chId.trim();
       String cleanMode = "video".equals(callMode) ? "video" : "audio";
+      if (!"open".equals(cleanAction)) {
+        stopNativeRingtoneInternal();
+      }
       try {
         NotificationManagerCompat.from(this).cancel(CALL_NOTIFICATION_ID);
       } catch (Throwable ignored) {}
@@ -768,24 +1122,142 @@ public class MainActivity extends BridgeActivity {
 
     @JavascriptInterface
     public void setCallWakeLock(boolean active) {
+      runOnUiThread(() -> applyShowOnLockScreenFlags(active));
+    }
+
+    @JavascriptInterface
+    public void startNativeRingtone() {
+      runOnUiThread(() -> startNativeRingtoneInternal());
+    }
+
+    @JavascriptInterface
+    public void stopNativeRingtone() {
+      runOnUiThread(() -> stopNativeRingtoneInternal());
+    }
+
+    @JavascriptInterface
+    public boolean canDrawOverlays() {
+      return hasOverlayPermissionInternal();
+    }
+
+    @JavascriptInterface
+    public void requestOverlayPermission() {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !hasOverlayPermissionInternal()) {
+        runOnUiThread(() -> {
+          if (isFinishing() || isDestroyed()) return;
+          try {
+            Intent intent = new Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:" + getPackageName())
+            );
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+          } catch (Throwable ignored) {}
+        });
+      }
+    }
+
+    @JavascriptInterface
+    public boolean isIgnoringBatteryOptimizations() {
+      return isIgnoringBatteryOptimizationsInternal();
+    }
+
+    @JavascriptInterface
+    public void requestIgnoreBatteryOptimizations() {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !isIgnoringBatteryOptimizationsInternal()) {
+        runOnUiThread(() -> {
+          if (isFinishing() || isDestroyed()) return;
+          try {
+            Intent intent = new Intent(
+                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:" + getPackageName())
+            );
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+          } catch (Throwable err) {
+            try {
+              Intent fallback = new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
+              fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+              startActivity(fallback);
+            } catch (Throwable ignored) {}
+          }
+        });
+      }
+    }
+
+    @JavascriptInterface
+    public void setBackgroundCallService(boolean active) {
+      backgroundServiceEnabled = active;
       runOnUiThread(() -> {
         if (isFinishing() || isDestroyed()) return;
         try {
+          Intent serviceIntent = new Intent(MainActivity.this, HowlBackgroundService.class);
           if (active) {
-            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-              setShowWhenLocked(true);
-              setTurnScreenOn(true);
-            }
+            ContextCompat.startForegroundService(MainActivity.this, serviceIntent);
           } else {
-            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-              setShowWhenLocked(false);
-              setTurnScreenOn(false);
-            }
+            stopService(serviceIntent);
           }
         } catch (Throwable ignored) {}
       });
+    }
+
+    @JavascriptInterface
+    public boolean bringToFrontForCall(String channelId, String mode) {
+      if (isFinishing() || isDestroyed()) return false;
+      final String safeChannel = channelId == null ? "" : channelId.trim();
+      final String safeMode = "video".equals(mode) ? "video" : "audio";
+
+      // Clear any lingering call notification so no pop-down overlaps the call screen
+      try {
+        NotificationManagerCompat.from(MainActivity.this).cancel(CALL_NOTIFICATION_ID);
+      } catch (Throwable ignored) {}
+
+      boolean lockedOrScreenOff = isDeviceLockedOrScreenOff();
+
+      // Already visible in foreground AND unlocked — calling screen renders directly on top
+      if (isActivityForeground && !lockedOrScreenOff) {
+        runOnUiThread(() -> applyShowOnLockScreenFlags(true));
+        return true;
+      }
+
+      // Howl was the top activity when the screen turned off/locked — wake screen directly over lock screen
+      if (isActivityForeground && lockedOrScreenOff) {
+        acquireCallScreenWakeLock();
+        runOnUiThread(() -> applyShowOnLockScreenFlags(true));
+        return true;
+      }
+
+      // Backgrounded (another app, home screen, or screen off):
+      // Direct background launch requires SYSTEM_ALERT_WINDOW on Android 10+.
+      // If not granted yet, return false so FullScreenIntent wakes a locked/off screen cleanly.
+      if (!hasOverlayPermissionInternal()) {
+        return false;
+      }
+
+      acquireCallScreenWakeLock();
+
+      runOnUiThread(() -> {
+        if (isFinishing() || isDestroyed()) return;
+        try {
+          applyShowOnLockScreenFlags(true);
+
+          // Do NOT force requestDismissKeyguard() here so PIN/pattern keypad never covers Answer/Decline
+          Intent launchIntent = new Intent(MainActivity.this, MainActivity.class);
+          launchIntent.addFlags(
+              Intent.FLAG_ACTIVITY_NEW_TASK
+                  | Intent.FLAG_ACTIVITY_SINGLE_TOP
+                  | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                  | Intent.FLAG_ACTIVITY_CLEAR_TOP
+          );
+          if (!safeChannel.isEmpty()) {
+            launchIntent.putExtra(EXTRA_CHANNEL_ID, safeChannel);
+          }
+          launchIntent.putExtra(EXTRA_CALL_ACTION, "open");
+          launchIntent.putExtra(EXTRA_CALL_MODE, safeMode);
+          startActivity(launchIntent);
+        } catch (Throwable ignored) {}
+      });
+      return true;
     }
 
     @JavascriptInterface
@@ -1318,6 +1790,7 @@ public class MainActivity extends BridgeActivity {
     @JavascriptInterface
     public void notifyCall(String title, String body, String channelId, String mode) {
       if (isFinishing() || isDestroyed()) return;
+      if (isActivityForeground && !isDeviceLockedOrScreenOff()) return;
       if (!hasNotificationPermission()) return;
       final String safeTitle = (title == null || title.trim().isEmpty()) ? "Incoming Howl Call" : title.trim();
       final String safeBody = (body == null || body.trim().isEmpty()) ? "Tap to answer" : body.trim();
@@ -1325,13 +1798,14 @@ public class MainActivity extends BridgeActivity {
       final String safeMode = "video".equals(mode) ? "video" : "audio";
       final String answerLabel = "video".equals(safeMode) ? "Answer Video" : "Answer";
 
+      if (isDeviceLockedOrScreenOff()) {
+        acquireCallScreenWakeLock();
+      }
+
       runOnUiThread(() -> {
         if (isFinishing() || isDestroyed()) return;
         try {
-          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-            setShowWhenLocked(true);
-            setTurnScreenOn(true);
-          }
+          applyShowOnLockScreenFlags(true);
 
           int pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
 
@@ -1367,16 +1841,11 @@ public class MainActivity extends BridgeActivity {
               pendingFlags
           );
 
-          Intent declineIntent = new Intent(MainActivity.this, MainActivity.class);
-          declineIntent.setFlags(
-              Intent.FLAG_ACTIVITY_SINGLE_TOP
-                  | Intent.FLAG_ACTIVITY_CLEAR_TOP
-                  | Intent.FLAG_ACTIVITY_NEW_TASK
-          );
+          Intent declineIntent = new Intent(MainActivity.this, CallActionReceiver.class);
+          declineIntent.setAction(ACTION_DECLINE_CALL);
           declineIntent.putExtra(EXTRA_CHANNEL_ID, safeChannel);
-          declineIntent.putExtra(EXTRA_CALL_ACTION, "decline");
           declineIntent.putExtra(EXTRA_CALL_MODE, safeMode);
-          PendingIntent declinePendingIntent = PendingIntent.getActivity(
+          PendingIntent declinePendingIntent = PendingIntent.getBroadcast(
               MainActivity.this,
               9012,
               declineIntent,
@@ -1393,8 +1862,9 @@ public class MainActivity extends BridgeActivity {
               .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
               .setOngoing(true)
               .setAutoCancel(false)
+              .setOnlyAlertOnce(true)
               .setTimeoutAfter(90000)
-              .setVibrate(new long[]{0, 450, 250, 450, 250, 450})
+              .setVibrate(RING_VIBRATION_PATTERN)
               .setContentIntent(openPendingIntent)
               .setFullScreenIntent(openPendingIntent, true)
               .addAction(android.R.drawable.ic_menu_call, answerLabel, answerPendingIntent)
@@ -1412,6 +1882,7 @@ public class MainActivity extends BridgeActivity {
     @JavascriptInterface
     public void cancelCallNotification() {
       runOnUiThread(() -> {
+        stopNativeRingtoneInternal();
         try {
           NotificationManagerCompat.from(MainActivity.this).cancel(CALL_NOTIFICATION_ID);
         } catch (Throwable ignored) {}
@@ -1567,7 +2038,182 @@ public class MainActivity extends BridgeActivity {
 }
 `;
   fs.writeFileSync(mainActivityPath, mainActivityJava, 'utf-8');
-  console.log('Configured MainActivity.java with single-source-of-truth IME inset padding, Capacitor inset neutralization, native notifications bridge, top safe-area inset, and auto-hiding bottom nav buttons.');
+
+  const callActionReceiverPath = path.join(path.dirname(mainActivityPath), 'CallActionReceiver.java');
+  const callActionReceiverJava = `package com.howl.homemessenger;
+
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+
+public class CallActionReceiver extends BroadcastReceiver {
+  @Override
+  public void onReceive(Context context, Intent intent) {
+    if (intent == null) return;
+    if (MainActivity.ACTION_DECLINE_CALL.equals(intent.getAction())) {
+      String chId = intent.getStringExtra(MainActivity.EXTRA_CHANNEL_ID);
+      String mode = intent.getStringExtra(MainActivity.EXTRA_CALL_MODE);
+      MainActivity.handleDeclineFromReceiver(context, chId, mode);
+    }
+  }
 }
+`;
+  fs.writeFileSync(callActionReceiverPath, callActionReceiverJava, 'utf-8');
+
+  const bgServicePath = path.join(path.dirname(mainActivityPath), 'HowlBackgroundService.java');
+  const bgServiceJava = `package com.howl.homemessenger;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ServiceInfo;
+import android.net.wifi.WifiManager;
+import android.os.Build;
+import android.os.IBinder;
+import android.os.PowerManager;
+import androidx.core.app.NotificationCompat;
+
+public class HowlBackgroundService extends Service {
+  static final String BG_CHANNEL_ID = "howl_background_service_v1";
+  static final int BG_NOTIFICATION_ID = 9002;
+
+  private PowerManager.WakeLock cpuWakeLock = null;
+  private WifiManager.WifiLock wifiLock = null;
+
+  @Override
+  public void onCreate() {
+    super.onCreate();
+    createSilentChannel();
+  }
+
+  private void createSilentChannel() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      NotificationManager manager = getSystemService(NotificationManager.class);
+      if (manager != null) {
+        NotificationChannel ch = new NotificationChannel(
+            BG_CHANNEL_ID,
+            "Howl Background Connection",
+            NotificationManager.IMPORTANCE_MIN
+        );
+        ch.setDescription("Keeps Howl ready to show incoming family calls while running in the background or when the screen is off");
+        ch.setSound(null, null);
+        ch.enableVibration(false);
+        ch.setShowBadge(false);
+        ch.setLockscreenVisibility(Notification.VISIBILITY_SECRET);
+        manager.createNotificationChannel(ch);
+      }
+    }
+  }
+
+  @SuppressWarnings("deprecation")
+  private void acquireBackgroundLocks() {
+    try {
+      PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+      if (pm != null && (cpuWakeLock == null || !cpuWakeLock.isHeld())) {
+        cpuWakeLock = pm.newWakeLock(
+            PowerManager.PARTIAL_WAKE_LOCK,
+            "Howl:BackgroundCallListener"
+        );
+        cpuWakeLock.setReferenceCounted(false);
+        cpuWakeLock.acquire();
+      }
+    } catch (Throwable ignored) {}
+
+    try {
+      WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+      if (wm != null && (wifiLock == null || !wifiLock.isHeld())) {
+        int lockMode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+            ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+        wifiLock = wm.createWifiLock(lockMode, "Howl:BackgroundCallWifi");
+        wifiLock.setReferenceCounted(false);
+        wifiLock.acquire();
+      }
+    } catch (Throwable ignored) {}
+  }
+
+  private void releaseBackgroundLocks() {
+    try {
+      if (cpuWakeLock != null && cpuWakeLock.isHeld()) {
+        cpuWakeLock.release();
+      }
+      cpuWakeLock = null;
+    } catch (Throwable ignored) {}
+    try {
+      if (wifiLock != null && wifiLock.isHeld()) {
+        wifiLock.release();
+      }
+      wifiLock = null;
+    } catch (Throwable ignored) {}
+  }
+
+  @Override
+  public int onStartCommand(Intent intent, int flags, int startId) {
+    try {
+      Intent openIntent = new Intent(this, MainActivity.class);
+      openIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+      int pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
+      PendingIntent pendingIntent = PendingIntent.getActivity(this, 9020, openIntent, pendingFlags);
+
+      Notification notification = new NotificationCompat.Builder(this, BG_CHANNEL_ID)
+          .setSmallIcon(android.R.drawable.stat_notify_sync_noanim)
+          .setContentTitle("Howl")
+          .setContentText("Ready for family calls")
+          .setPriority(NotificationCompat.PRIORITY_MIN)
+          .setCategory(NotificationCompat.CATEGORY_SERVICE)
+          .setSilent(true)
+          .setOngoing(true)
+          .setShowWhen(false)
+          .setContentIntent(pendingIntent)
+          .build();
+
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        startForeground(
+            BG_NOTIFICATION_ID,
+            notification,
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        );
+      } else {
+        startForeground(BG_NOTIFICATION_ID, notification);
+      }
+      acquireBackgroundLocks();
+    } catch (Throwable err) {
+      releaseBackgroundLocks();
+      stopSelf();
+      return START_NOT_STICKY;
+    }
+    return START_STICKY;
+  }
+
+  @Override
+  public void onDestroy() {
+    releaseBackgroundLocks();
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+        stopForeground(STOP_FOREGROUND_REMOVE);
+      } else {
+        stopForeground(true);
+      }
+    } catch (Throwable ignored) {}
+    super.onDestroy();
+  }
+
+  @Override
+  public IBinder onBind(Intent intent) {
+    return null;
+  }
+}
+`;
+  fs.writeFileSync(bgServicePath, bgServiceJava, 'utf-8');
+
+  console.log('Configured MainActivity.java, CallActionReceiver.java, and HowlBackgroundService.java with screen-off/lock-screen call wake, background CPU/Wi-Fi wake locks, direct overlay call takeover, looping ringtone + vibration, and zero-overlap call alerts.');
+}
+
+
+
 
 

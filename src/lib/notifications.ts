@@ -246,6 +246,76 @@ export function setNativeCallWakeLock(active: boolean): void {
   }
 }
 
+export function canAndroidDrawOverlays(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    if (typeof window.HowlAndroid?.canDrawOverlays === 'function') {
+      return Boolean(window.HowlAndroid.canDrawOverlays());
+    }
+  } catch {
+    // Ignore native bridge errors
+  }
+  return false;
+}
+
+export function requestAndroidOverlayPermission(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.HowlAndroid?.requestOverlayPermission?.();
+  } catch {
+    // Ignore native bridge errors
+  }
+}
+
+export function isAndroidBatteryUnrestricted(): boolean {
+  if (typeof window === 'undefined') return true;
+  try {
+    if (typeof window.HowlAndroid?.isIgnoringBatteryOptimizations === 'function') {
+      return Boolean(window.HowlAndroid.isIgnoringBatteryOptimizations());
+    }
+  } catch {
+    // Ignore native bridge errors
+  }
+  return true;
+}
+
+export function requestAndroidBatteryUnrestricted(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.HowlAndroid?.requestIgnoreBatteryOptimizations?.();
+  } catch {
+    // Ignore native bridge errors
+  }
+}
+
+export function setAndroidBackgroundCallService(active: boolean): void {
+  if (typeof window === 'undefined') return;
+  const {isNativeAndroid} = detectNativeRuntime();
+  if (!isNativeAndroid) return;
+  try {
+    window.HowlAndroid?.setBackgroundCallService?.(active);
+  } catch {
+    // Ignore native bridge errors
+  }
+}
+
+export function bringAndroidCallScreenToFront(
+  channelId: string,
+  mode: 'audio' | 'video' = 'audio',
+): boolean {
+  if (typeof window === 'undefined') return false;
+  const {isNativeAndroid} = detectNativeRuntime();
+  if (!isNativeAndroid) return false;
+  try {
+    if (typeof window.HowlAndroid?.bringToFrontForCall === 'function') {
+      return Boolean(window.HowlAndroid.bringToFrontForCall(channelId, mode));
+    }
+  } catch {
+    // Fall back to notification if direct takeover fails
+  }
+  return false;
+}
+
 export async function dispatchIncomingCallNotification(options: {
   title: string;
   body: string;
@@ -260,9 +330,15 @@ export async function dispatchIncomingCallNotification(options: {
   const mode = options.mode === 'video' ? 'video' : 'audio';
   const {isNativeAndroid, isDesktopApp} = detectNativeRuntime();
 
-  // 1. Standalone Android APK dedicated ongoing call notification with Answer/Decline actions
+  // 1. Standalone Android APK: bring the full-screen calling screen directly on top
+  // without posting a simultaneous pop-down banner. Only fall back to a call alert
+  // if the app is backgrounded on an unlocked screen and overlay permission wasn't granted.
   if (isNativeAndroid) {
     try {
+      const broughtToFront = bringAndroidCallScreenToFront(options.channelId, mode);
+      if (broughtToFront) {
+        return true;
+      }
       if (typeof window.HowlAndroid?.notifyCall === 'function') {
         window.HowlAndroid.notifyCall(title, body, options.channelId, mode);
         return true;

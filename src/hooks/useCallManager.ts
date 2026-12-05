@@ -52,6 +52,7 @@ export interface NativeCallAction {
 
 interface PeerConnectionEntry {
   pc: RTCPeerConnection;
+  generation: number;
   pendingIce: RTCIceCandidateInit[];
   remoteStream: MediaStream;
   makingOffer: boolean;
@@ -62,9 +63,12 @@ interface PeerConnectionEntry {
 const MAX_CALL_PARTICIPANTS = 6;
 const POST_JOIN_GRACE_MS = 6000;
 const HEARTBEAT_INTERVAL_MS = 20_000;
-const SIGNAL_RETRY_INTERVAL_MS = 6000;
+const CONNECTION_WATCHDOG_MS = 5000;
 const NATIVE_ACTION_MAX_AGE_MS = 15_000;
+const CALL_TOMBSTONE_TTL_MS = 180_000;
+const POST_HANGUP_COOLDOWN_MS = 5_000;
 
+// Cross-app parity WebRTC config: Google + Cloudflare STUN, Unified Plan, max-bundle, rtcpMuxPolicy require
 const CLOUD_RTC_CONFIG: RTCConfiguration = {
   iceServers: [
     {
@@ -74,14 +78,24 @@ const CLOUD_RTC_CONFIG: RTCConfiguration = {
         'stun:stun2.l.google.com:19302',
         'stun:stun3.l.google.com:19302',
         'stun:stun4.l.google.com:19302',
+        'stun:stun.cloudflare.com:3478',
       ],
     },
   ],
+  bundlePolicy: 'max-bundle',
+  rtcpMuxPolicy: 'require',
   iceCandidatePoolSize: 4,
 };
 
 const HOME_RTC_CONFIG: RTCConfiguration = {
-  iceServers: [{urls: ['stun:stun.l.google.com:19302']}],
+  iceServers: [
+    {
+      urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'],
+    },
+  ],
+  bundlePolicy: 'max-bundle',
+  rtcpMuxPolicy: 'require',
+  iceCandidatePoolSize: 2,
 };
 
 function isChannelAccessibleToMember(channel: Channel | undefined, memberId: string | null): boolean {
@@ -90,22 +104,73 @@ function isChannelAccessibleToMember(channel: Channel | undefined, memberId: str
   return channel.participantIds.includes(memberId);
 }
 
-function getVideoConstraints(desiredFacing: 'user' | 'environment'): MediaTrackConstraints {
-  const {isNativeAndroid} = detectNativeRuntime();
-  if (isNativeAndroid) {
-    return {
-      facingMode: desiredFacing,
-      width: {ideal: 640, max: 960},
-      height: {ideal: 480, max: 720},
-      frameRate: {ideal: 20, max: 24},
-    };
-  }
+function isPeerClosed(pc: RTCPeerConnection): boolean {
+  return pc.signalingState === 'closed';
+}
+
+// Fast, reliable 480p @ 24fps primary constraints + 360p @ 15fps fallback (Galaxy Tab A8 & mobile parity)
+function getPrimaryVideoConstraints(desiredFacing: 'user' | 'environment'): MediaTrackConstraints {
   return {
     facingMode: desiredFacing,
-    width: {ideal: 1280, max: 1280},
-    height: {ideal: 720, max: 720},
-    frameRate: {ideal: 24, max: 30},
+    width: {ideal: 640, max: 640},
+    height: {ideal: 480, max: 480},
+    frameRate: {ideal: 24, max: 24},
   };
+}
+
+function getFallbackVideoConstraints(desiredFacing: 'user' | 'environment'): MediaTrackConstraints {
+  return {
+    facingMode: desiredFacing,
+    width: {ideal: 480, max: 640},
+    height: {ideal: 360, max: 480},
+    frameRate: {ideal: 15, max: 20},
+  };
+}
+
+// Prefer VP8/VP9 codecs first and filter out H.264 High Profile (640c/6400) for cross-device stability
+function applyVideoCodecPreferences(pc: RTCPeerConnection): void {
+  try {
+    if (typeof RTCRtpReceiver === 'undefined' || typeof RTCRtpReceiver.getCapabilities !== 'function') {
+      return;
+    }
+    const caps = RTCRtpReceiver.getCapabilities('video');
+    if (!caps || !Array.isArray(caps.codecs) || caps.codecs.length === 0) return;
+
+    const safeCodecs = caps.codecs.filter((codec) => {
+      const mime = (codec.mimeType || '').toLowerCase();
+      const fmtp = (codec.sdpFmtpLine || '').toLowerCase();
+      if (mime === 'video/h264' && (fmtp.includes('profile-level-id=640c') || fmtp.includes('profile-level-id=6400'))) {
+        return false;
+      }
+      return true;
+    });
+
+    const rankCodec = (codec: {mimeType?: string}): number => {
+      const mime = (codec.mimeType || '').toLowerCase();
+      if (mime === 'video/vp8') return 0;
+      if (mime === 'video/vp9') return 1;
+      if (mime === 'video/rtx' || mime === 'video/red' || mime === 'video/ulpfec') return 3;
+      return 2;
+    };
+
+    const ordered = [...safeCodecs].sort((a, b) => rankCodec(a) - rankCodec(b));
+    if (ordered.length === 0) return;
+
+    for (const transceiver of pc.getTransceivers()) {
+      const isVideo =
+        transceiver.receiver?.track?.kind === 'video' ||
+        transceiver.sender?.track?.kind === 'video';
+      if (isVideo && typeof transceiver.setCodecPreferences === 'function') {
+        try {
+          transceiver.setCodecPreferences(ordered);
+        } catch {
+          // Ignore if browser rejects a specific codec list
+        }
+      }
+    }
+  } catch {
+    // Non-fatal codec preference fallback
+  }
 }
 
 function mapMediaError(err: unknown): string {
@@ -151,6 +216,8 @@ export function useCallManager({
   const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream>>({});
   const [callError, setCallError] = useState<string | null>(null);
   const [dismissedCallKeys, setDismissedCallKeys] = useState<Record<string, number>>({});
+  const [channelCooldownUntil, setChannelCooldownUntil] = useState<Record<string, number>>({});
+  const [isJoiningCall, setIsJoiningCall] = useState<boolean>(false);
   const [connectionState, setConnectionState] = useState<CallConnectionState>('idle');
 
   const peersRef = useRef<Map<string, PeerConnectionEntry>>(new Map());
@@ -168,13 +235,23 @@ export function useCallManager({
   const cameraOffRef = useRef(cameraOff);
   const isScreenSharingRef = useRef(isScreenSharing);
   const hadRemotePeerRef = useRef(false);
+  const hadRemoteParticipantRef = useRef(false);
+  const callConfirmedInSnapshotRef = useRef(false);
   const joiningCallRef = useRef(false);
+  const sessionGenerationRef = useRef<number>(0);
+  const signalUnsubRef = useRef<(() => void) | null>(null);
+  const pendingEarlySignalsRef = useRef<CallSignalPayload[]>([]);
+  const initiatedPeerIdsRef = useRef<Set<string>>(new Set());
+  const watchdogTimerRef = useRef<number | null>(null);
   const callJoinedAtRef = useRef<number>(0);
   const onOpenChannelRef = useRef(onOpenChannel);
   const notifiedIncomingKeyRef = useRef<string | null>(null);
   const lastRingingCallRef = useRef<ActiveCallInfo | null>(null);
   const handledCallKeyRef = useRef<string | null>(null);
   const pendingNativeActionRef = useRef<(NativeCallAction & {receivedAt: number}) | null>(null);
+  const endedCallTombstonesRef = useRef<Map<string, number>>(new Map());
+  const channelCooldownUntilRef = useRef<Record<string, number>>(channelCooldownUntil);
+  const cooldownTimersRef = useRef<Map<string, number>>(new Map());
 
   activeCallsByChannelRef.current = activeCallsByChannel;
   currentCallChannelIdRef.current = currentCallChannelId;
@@ -187,6 +264,101 @@ export function useCallManager({
   cameraOffRef.current = cameraOff;
   isScreenSharingRef.current = isScreenSharing;
   onOpenChannelRef.current = onOpenChannel;
+  channelCooldownUntilRef.current = channelCooldownUntil;
+
+  const isCallBlockedOrTombstoned = useCallback((call: ActiveCallInfo): boolean => {
+    const now = Date.now();
+    const key = `${call.channelId}:${call.startedAt}`;
+    const tombExpiry = endedCallTombstonesRef.current.get(key) || 0;
+    if (tombExpiry > now) return true;
+    if (tombExpiry > 0) {
+      endedCallTombstonesRef.current.delete(key);
+    }
+    const cooldownExpiry = channelCooldownUntilRef.current[call.channelId] || 0;
+    if (cooldownExpiry > now) return true;
+    return false;
+  }, []);
+
+  const isChannelInCallCooldown = useCallback(
+    (channelId: string): boolean => {
+      return (channelCooldownUntil[channelId] || 0) > Date.now();
+    },
+    [channelCooldownUntil],
+  );
+
+  const recordEndedCallAndCooldown = useCallback(
+    (channelId: string, call?: ActiveCallInfo | null, options?: {optimisticRemove?: boolean}) => {
+      const now = Date.now();
+
+      // Prune expired tombstones
+      for (const [k, exp] of Array.from(endedCallTombstonesRef.current.entries())) {
+        if (exp <= now) {
+          endedCallTombstonesRef.current.delete(k);
+        }
+      }
+
+      if (call) {
+        const callKey = `${channelId}:${call.startedAt}`;
+        endedCallTombstonesRef.current.set(callKey, now + CALL_TOMBSTONE_TTL_MS);
+        handledCallKeyRef.current = callKey;
+        setDismissedCallKeys((prev) => ({...prev, [callKey]: now}));
+      }
+
+      // Start 5-second temporary block of use on this channel so retries/stale snapshots cannot pop back up
+      const until = now + POST_HANGUP_COOLDOWN_MS;
+      channelCooldownUntilRef.current = {
+        ...channelCooldownUntilRef.current,
+        [channelId]: until,
+      };
+      setChannelCooldownUntil((prev) => ({...prev, [channelId]: until}));
+
+      const prevTimer = cooldownTimersRef.current.get(channelId);
+      if (prevTimer !== undefined) {
+        window.clearTimeout(prevTimer);
+      }
+      const timerId = window.setTimeout(() => {
+        cooldownTimersRef.current.delete(channelId);
+        const currentUntil = channelCooldownUntilRef.current[channelId] || 0;
+        if (currentUntil <= Date.now()) {
+          const nextRef = {...channelCooldownUntilRef.current};
+          delete nextRef[channelId];
+          channelCooldownUntilRef.current = nextRef;
+          setChannelCooldownUntil((prev) => {
+            if (!(channelId in prev)) return prev;
+            const next = {...prev};
+            delete next[channelId];
+            return next;
+          });
+        }
+      }, POST_HANGUP_COOLDOWN_MS + 80);
+      cooldownTimersRef.current.set(channelId, timerId);
+
+      // Cancel any queued native action targeting this channel
+      if (
+        pendingNativeActionRef.current &&
+        (!pendingNativeActionRef.current.channelId ||
+          pendingNativeActionRef.current.channelId === channelId)
+      ) {
+        pendingNativeActionRef.current = null;
+      }
+
+      // Optimistically clear local active call entry immediately so incomingCall never flashes
+      if (options?.optimisticRemove !== false) {
+        if (channelId in activeCallsByChannelRef.current) {
+          const nextRef = {...activeCallsByChannelRef.current};
+          delete nextRef[channelId];
+          activeCallsByChannelRef.current = nextRef;
+        }
+        setActiveCallsByChannel((prev) => {
+          if (!(channelId in prev)) return prev;
+          const next = {...prev};
+          delete next[channelId];
+          return next;
+        });
+      }
+    },
+    [],
+  );
 
   const canScreenShare = useMemo(() => {
     if (typeof navigator === 'undefined') return false;
@@ -206,6 +378,7 @@ export function useCallManager({
     return activeCallsByChannel[currentCallChannelId] || null;
   }, [activeCallsByChannel, currentCallChannelId]);
 
+  // Authorize new DM incoming calls directly via allowedMemberIds even before channels list finishes syncing
   const incomingCall = useMemo(() => {
     if (!currentMember || currentCallChannelId) return null;
     const myId = currentMember.id;
@@ -214,20 +387,31 @@ export function useCallManager({
     const candidates = Object.values(activeCallsByChannel)
       .filter((call) => {
         const ch = channelById.get(call.channelId);
-        const accessible = ch
-          ? isChannelAccessibleToMember(ch, myId)
-          : call.channelType !== 'dm' || Boolean(call.allowedMemberIds?.includes(myId));
+        const accessible =
+          call.channelType === 'dm'
+            ? Boolean(call.allowedMemberIds?.includes(myId)) ||
+              Boolean(ch && isChannelAccessibleToMember(ch, myId))
+            : true;
         if (!accessible) return false;
         if (call.participants.length === 0) return false;
         if (call.participants.some((p) => p.memberId === myId)) return false;
         const dismissKey = `${call.channelId}:${call.startedAt}`;
         if (dismissedCallKeys[dismissKey]) return false;
+        if (isCallBlockedOrTombstoned(call)) return false;
         return true;
       })
       .sort((a, b) => b.startedAt - a.startedAt);
 
     return candidates[0] || null;
-  }, [activeCallsByChannel, channels, currentCallChannelId, currentMember, dismissedCallKeys]);
+  }, [
+    activeCallsByChannel,
+    channelCooldownUntil,
+    channels,
+    currentCallChannelId,
+    currentMember,
+    dismissedCallKeys,
+    isCallBlockedOrTombstoned,
+  ]);
 
   const incomingCallKey = incomingCall ? `${incomingCall.channelId}:${incomingCall.startedAt}` : null;
   const isIncomingModalHidden = Boolean(incomingCallKey && hiddenIncomingKey === incomingCallKey);
@@ -328,40 +512,20 @@ export function useCallManager({
     setConnectionState('connecting');
   }, []);
 
+  // Safe snapshot-then-close teardown for a single peer
   const closePeer = useCallback(
     (peerId: string) => {
       const entry = peersRef.current.get(peerId);
-      if (entry) {
-        if (entry.disconnectTimer !== undefined) {
-          window.clearTimeout(entry.disconnectTimer);
-          entry.disconnectTimer = undefined;
-        }
-        try {
-          entry.pc.onicecandidate = null;
-          entry.pc.ontrack = null;
-          entry.pc.onconnectionstatechange = null;
-          entry.pc.oniceconnectionstatechange = null;
-          entry.pc.close();
-        } catch {
-          // Ignore close errors
-        }
-        peersRef.current.delete(peerId);
-      }
+      peersRef.current.delete(peerId);
+      initiatedPeerIdsRef.current.delete(peerId);
+
       setRemoteStreams((prev) => {
         if (!(peerId in prev)) return prev;
         const next = {...prev};
         delete next[peerId];
         return next;
       });
-      recomputeConnectionState();
-    },
-    [recomputeConnectionState],
-  );
 
-  const stopAllMediaAndPeers = useCallback(() => {
-    stopRingtone();
-    for (const peerId of Array.from(peersRef.current.keys())) {
-      const entry = peersRef.current.get(peerId);
       if (entry) {
         if (entry.disconnectTimer !== undefined) {
           window.clearTimeout(entry.disconnectTimer);
@@ -377,61 +541,161 @@ export function useCallManager({
           // Ignore close errors
         }
       }
-    }
-    peersRef.current.clear();
-    setRemoteStreams({});
+      recomputeConnectionState();
+    },
+    [recomputeConnectionState],
+  );
 
-    if (screenStreamRef.current) {
-      for (const track of screenStreamRef.current.getTracks()) {
-        try {
-          track.stop();
-        } catch {
-          // Ignore stop errors
-        }
-      }
-      screenStreamRef.current = null;
+  // Crash-free ordered teardown: clear UI state first so renderers detach, bump generation, snapshot & null refs, then dispose tracks & PCs
+  const stopAllMediaAndPeers = useCallback(() => {
+    stopRingtone();
+    sessionGenerationRef.current += 1;
+    joiningCallRef.current = false;
+    setIsJoiningCall(false);
+
+    if (watchdogTimerRef.current !== null) {
+      window.clearTimeout(watchdogTimerRef.current);
+      watchdogTimerRef.current = null;
     }
 
-    if (cameraTrackRef.current) {
+    const unsubSignals = signalUnsubRef.current;
+    signalUnsubRef.current = null;
+    if (unsubSignals) {
       try {
-        cameraTrackRef.current.stop();
+        unsubSignals();
       } catch {
-        // Ignore stop errors
+        // Ignore unsubscribe error
       }
-      cameraTrackRef.current = null;
     }
 
-    if (localStreamRef.current) {
-      for (const track of localStreamRef.current.getTracks()) {
-        try {
-          track.stop();
-        } catch {
-          // Ignore stop errors
-        }
-      }
-      localStreamRef.current = null;
-    }
+    pendingEarlySignalsRef.current = [];
+    initiatedPeerIdsRef.current.clear();
 
+    // Snapshot & null refs first
+    const peerSnapshot = Array.from(peersRef.current.values());
+    peersRef.current.clear();
+    const screenSnapshot = screenStreamRef.current;
+    screenStreamRef.current = null;
+    const camTrackSnapshot = cameraTrackRef.current;
+    cameraTrackRef.current = null;
+    const localSnapshot = localStreamRef.current;
+    localStreamRef.current = null;
+    hadRemotePeerRef.current = false;
+    hadRemoteParticipantRef.current = false;
+    callConfirmedInSnapshotRef.current = false;
+
+    // Immediately clear React UI state so <video>/<audio> elements detach cleanly first
     setLocalStream(null);
+    setRemoteStreams({});
     setIsScreenSharing(false);
     setCameraOff(true);
     setMuted(false);
     setConnectionState('idle');
-    hadRemotePeerRef.current = false;
+
+    // Dispose in strict order: disable & stop tracks -> null handlers & close PeerConnections
+    if (screenSnapshot) {
+      for (const track of screenSnapshot.getTracks()) {
+        try {
+          track.enabled = false;
+          track.stop();
+        } catch {
+          // Ignore stop errors
+        }
+      }
+    }
+    if (camTrackSnapshot) {
+      try {
+        camTrackSnapshot.enabled = false;
+        camTrackSnapshot.stop();
+      } catch {
+        // Ignore stop errors
+      }
+    }
+    if (localSnapshot) {
+      for (const track of localSnapshot.getTracks()) {
+        try {
+          track.enabled = false;
+          track.stop();
+        } catch {
+          // Ignore stop errors
+        }
+      }
+    }
+
+    for (const entry of peerSnapshot) {
+      if (entry.disconnectTimer !== undefined) {
+        window.clearTimeout(entry.disconnectTimer);
+        entry.disconnectTimer = undefined;
+      }
+      try {
+        entry.pc.onicecandidate = null;
+        entry.pc.ontrack = null;
+        entry.pc.onconnectionstatechange = null;
+        entry.pc.oniceconnectionstatechange = null;
+        entry.pc.close();
+      } catch {
+        // Ignore close errors
+      }
+    }
   }, []);
 
+  const endActiveCallFromRemote = useCallback(
+    (alsoNotifyBackend = false) => {
+      const chId = currentCallChannelIdRef.current;
+      const me = currentMemberRef.current;
+      if (!chId) return;
+
+      const existingCall = activeCallsByChannelRef.current[chId] || null;
+      recordEndedCallAndCooldown(chId, existingCall, {optimisticRemove: true});
+      lastRingingCallRef.current = null;
+
+      currentCallChannelIdRef.current = null;
+      setCurrentCallChannelId(null);
+      setIsMinimized(false);
+      setCallStartedAt(null);
+      setCallError(null);
+      cancelIncomingCallNotification();
+      stopAllMediaAndPeers();
+      playCallEndedTone();
+
+      if (alsoNotifyBackend && me) {
+        if (isCloudModeRef.current) {
+          const hhId = householdIdRef.current;
+          if (hhId) {
+            void leaveCloudCall({householdId: hhId, channelId: chId, memberId: me.id});
+          }
+        } else {
+          sendWsJsonRef.current({type: 'call:leave', channelId: chId});
+        }
+      }
+    },
+    [recordEndedCallAndCooldown, stopAllMediaAndPeers],
+  );
+
   const createOfferForPeer = useCallback(
-    async (channelId: string, peerId: string, entry: PeerConnectionEntry, iceRestart = false) => {
-      if (entry.makingOffer) return;
+    async (
+      channelId: string,
+      peerId: string,
+      entry: PeerConnectionEntry,
+      options?: {iceRestart?: boolean; kind?: 'offer' | 'renegotiate'},
+    ) => {
+      const generation = entry.generation;
+      if (generation !== sessionGenerationRef.current) return;
+      if (entry.makingOffer || entry.pc.signalingState === 'closed') return;
+
       entry.makingOffer = true;
       try {
         const offer = await entry.pc.createOffer({
           offerToReceiveAudio: true,
           offerToReceiveVideo: true,
-          iceRestart,
+          iceRestart: Boolean(options?.iceRestart),
         });
+        if (generation !== sessionGenerationRef.current || isPeerClosed(entry.pc)) {
+          return;
+        }
         await entry.pc.setLocalDescription(offer);
-        await sendSignalToPeer(channelId, peerId, 'offer', {
+        if (generation !== sessionGenerationRef.current) return;
+        await sendSignalToPeer(channelId, peerId, options?.kind || 'offer', {
           type: offer.type,
           sdp: offer.sdp,
         });
@@ -447,14 +711,18 @@ export function useCallManager({
   const ensurePeerConnection = useCallback(
     (channelId: string, peerId: string): PeerConnectionEntry => {
       const existing = peersRef.current.get(peerId);
-      if (existing) return existing;
+      if (existing && existing.generation === sessionGenerationRef.current) {
+        return existing;
+      }
 
+      const generation = sessionGenerationRef.current;
       const pc = new RTCPeerConnection(
         isCloudModeRef.current ? CLOUD_RTC_CONFIG : HOME_RTC_CONFIG,
       );
       const remoteStream = new MediaStream();
       const entry: PeerConnectionEntry = {
         pc,
+        generation,
         pendingIce: [],
         remoteStream,
         makingOffer: false,
@@ -462,21 +730,37 @@ export function useCallManager({
       };
       peersRef.current.set(peerId, entry);
 
-      // Attach current local audio & video tracks
+      // Attach current local audio & video tracks; if audio-only, add Unified Plan recvonly video transceiver
       const stream = localStreamRef.current;
+      let hasLocalVideoTrack = false;
       if (stream) {
         for (const track of stream.getTracks()) {
           pc.addTrack(track, stream);
+          if (track.kind === 'video') hasLocalVideoTrack = true;
         }
       }
+      if (!hasLocalVideoTrack) {
+        try {
+          pc.addTransceiver('video', {direction: 'recvonly'});
+        } catch {
+          // Ignore if addTransceiver is unsupported
+        }
+      }
+      applyVideoCodecPreferences(pc);
 
       pc.onicecandidate = (evt) => {
-        if (evt.candidate) {
-          void sendSignalToPeer(channelId, peerId, 'ice', evt.candidate.toJSON());
+        if (generation !== sessionGenerationRef.current) return;
+        if (evt.candidate && evt.candidate.candidate) {
+          void sendSignalToPeer(channelId, peerId, 'ice', {
+            candidate: evt.candidate.candidate,
+            sdpMid: evt.candidate.sdpMid ?? null,
+            sdpMLineIndex: evt.candidate.sdpMLineIndex ?? 0,
+          });
         }
       };
 
       pc.ontrack = (evt) => {
+        if (generation !== sessionGenerationRef.current) return;
         const incomingStreams = evt.streams;
         if (incomingStreams && incomingStreams[0]) {
           for (const track of incomingStreams[0].getTracks()) {
@@ -489,13 +773,13 @@ export function useCallManager({
             entry.remoteStream.addTrack(evt.track);
           }
         }
-        // Trigger React re-render with a fresh MediaStream wrapper reference
         const refreshed = new MediaStream(entry.remoteStream.getTracks());
         entry.remoteStream = refreshed;
         setRemoteStreams((prev) => ({...prev, [peerId]: refreshed}));
       };
 
       const handlePeerStateUpdate = () => {
+        if (generation !== sessionGenerationRef.current) return;
         const connState = pc.connectionState;
         const iceState = pc.iceConnectionState;
 
@@ -516,7 +800,10 @@ export function useCallManager({
           }
           const me = currentMemberRef.current;
           if (me && me.id < peerId && currentCallChannelIdRef.current === channelId) {
-            void createOfferForPeer(channelId, peerId, entry, true);
+            void createOfferForPeer(channelId, peerId, entry, {
+              iceRestart: true,
+              kind: 'renegotiate',
+            });
           }
         } else if (connState === 'disconnected' || iceState === 'disconnected') {
           const me = currentMemberRef.current;
@@ -528,6 +815,7 @@ export function useCallManager({
           ) {
             entry.disconnectTimer = window.setTimeout(() => {
               entry.disconnectTimer = undefined;
+              if (generation !== sessionGenerationRef.current) return;
               if (
                 currentCallChannelIdRef.current === channelId &&
                 peersRef.current.get(peerId) === entry &&
@@ -536,7 +824,10 @@ export function useCallManager({
                   entry.pc.iceConnectionState === 'disconnected' ||
                   entry.pc.iceConnectionState === 'failed')
               ) {
-                void createOfferForPeer(channelId, peerId, entry, true);
+                void createOfferForPeer(channelId, peerId, entry, {
+                  iceRestart: true,
+                  kind: 'renegotiate',
+                });
               }
             }, 3500);
           }
@@ -554,7 +845,7 @@ export function useCallManager({
     [createOfferForPeer, recomputeConnectionState, sendSignalToPeer],
   );
 
-  // Serialize incoming WebRTC signals per peer so concurrent offer/answer/ICE events never race
+  // Serialize incoming WebRTC signals per peer and buffer any early signals arriving during join handshake
   const handleIncomingSignal = useCallback(
     (signal: CallSignalPayload) => {
       const activeChId = currentCallChannelIdRef.current;
@@ -563,12 +854,19 @@ export function useCallManager({
       if (signal.channelId !== activeChId) return;
       if (signal.toMemberId !== me.id || signal.fromMemberId === me.id) return;
 
+      if (joiningCallRef.current) {
+        pendingEarlySignalsRef.current.push(signal);
+        return;
+      }
+
+      const generation = sessionGenerationRef.current;
       const peerId = signal.fromMemberId;
       const entry = ensurePeerConnection(activeChId, peerId);
 
       entry.signalQueue = entry.signalQueue
         .then(async () => {
           if (
+            generation !== sessionGenerationRef.current ||
             currentCallChannelIdRef.current !== activeChId ||
             peersRef.current.get(peerId) !== entry
           ) {
@@ -581,7 +879,7 @@ export function useCallManager({
             const desc = signal.data as RTCSessionDescriptionInit;
             if (!desc?.sdp) return;
 
-            // Glare handling: polite peer rolls back if both sides sent an offer simultaneously
+            // Glare resolution: smaller UID initiates; larger UID is polite peer and rolls back on collision
             const isPolite = me.id > peerId;
             const offerCollision = entry.makingOffer || pc.signalingState !== 'stable';
             if (offerCollision && !isPolite) {
@@ -589,9 +887,14 @@ export function useCallManager({
             }
             if (offerCollision && isPolite) {
               await pc.setLocalDescription({type: 'rollback'});
+              if (generation !== sessionGenerationRef.current) return;
             }
 
-            await pc.setRemoteDescription(new RTCSessionDescription(desc));
+            await pc.setRemoteDescription(new RTCSessionDescription({type: 'offer', sdp: desc.sdp}));
+            if (generation !== sessionGenerationRef.current || isPeerClosed(pc)) return;
+
+            applyVideoCodecPreferences(pc);
+
             while (entry.pendingIce.length > 0) {
               const candidate = entry.pendingIce.shift();
               if (candidate) {
@@ -600,7 +903,9 @@ export function useCallManager({
             }
 
             const answer = await pc.createAnswer();
+            if (generation !== sessionGenerationRef.current || isPeerClosed(pc)) return;
             await pc.setLocalDescription(answer);
+            if (generation !== sessionGenerationRef.current) return;
             await sendSignalToPeer(activeChId, peerId, 'answer', {
               type: answer.type,
               sdp: answer.sdp,
@@ -611,7 +916,8 @@ export function useCallManager({
           if (signal.kind === 'answer') {
             const desc = signal.data as RTCSessionDescriptionInit;
             if (!desc?.sdp || pc.signalingState !== 'have-local-offer') return;
-            await pc.setRemoteDescription(new RTCSessionDescription(desc));
+            await pc.setRemoteDescription(new RTCSessionDescription({type: 'answer', sdp: desc.sdp}));
+            if (generation !== sessionGenerationRef.current || isPeerClosed(pc)) return;
             while (entry.pendingIce.length > 0) {
               const candidate = entry.pendingIce.shift();
               if (candidate) {
@@ -638,20 +944,82 @@ export function useCallManager({
     [ensurePeerConnection, sendSignalToPeer],
   );
 
-  // Cloud Sync per-call signal subscription while in an active call
-  useEffect(() => {
-    if (!isCloudMode || !householdId || !currentCallChannelId || !currentMember) return;
-    return subscribeCloudCallSignals(
-      householdId,
-      currentCallChannelId,
-      currentMember.id,
-      (signal) => {
-        handleIncomingSignal(signal);
-      },
-    );
-  }, [isCloudMode, householdId, currentCallChannelId, currentMember, handleIncomingSignal]);
+  // Sync peer mesh against a call session snapshot (gated while joiningCallRef.current === true)
+  const syncPeerMesh = useCallback(
+    (channelId: string, call: ActiveCallInfo) => {
+      if (joiningCallRef.current) return;
+      const me = currentMemberRef.current;
+      if (!me || currentCallChannelIdRef.current !== channelId) return;
 
-  // Keep Cloud Sync call document fresh while participating (every 20s)
+      const myId = me.id;
+      const remoteParticipantIds = new Set(
+        call.participants.filter((p) => p.memberId !== myId).map((p) => p.memberId),
+      );
+
+      if (remoteParticipantIds.size > 0) {
+        hadRemoteParticipantRef.current = true;
+        stopRingtone();
+      } else if (hadRemoteParticipantRef.current) {
+        // Only one person remains after others hung up — auto-end cleanly on this side too
+        endActiveCallFromRemote(true);
+        return;
+      }
+
+      // Close peers who left
+      for (const peerId of Array.from(peersRef.current.keys())) {
+        if (!remoteParticipantIds.has(peerId)) {
+          closePeer(peerId);
+        }
+      }
+
+      // Connect to new peers (smaller UID initiates SDP offer; deduplicated via initiatedPeerIdsRef)
+      for (const peerId of remoteParticipantIds) {
+        const entry = ensurePeerConnection(channelId, peerId);
+        if (myId < peerId && !initiatedPeerIdsRef.current.has(peerId)) {
+          initiatedPeerIdsRef.current.add(peerId);
+          void createOfferForPeer(channelId, peerId, entry, {kind: 'offer'});
+        }
+      }
+    },
+    [closePeer, createOfferForPeer, endActiveCallFromRemote, ensurePeerConnection],
+  );
+
+  // Start a single 5-second connection watchdog that sends one renegotiate offer if peers are still connecting
+  const armConnectionWatchdog = useCallback(
+    (channelId: string, generation: number) => {
+      if (watchdogTimerRef.current !== null) {
+        window.clearTimeout(watchdogTimerRef.current);
+      }
+      watchdogTimerRef.current = window.setTimeout(() => {
+        watchdogTimerRef.current = null;
+        if (
+          generation !== sessionGenerationRef.current ||
+          currentCallChannelIdRef.current !== channelId ||
+          joiningCallRef.current
+        ) {
+          return;
+        }
+        const me = currentMemberRef.current;
+        if (!me) return;
+        for (const [peerId, entry] of peersRef.current.entries()) {
+          const cState = entry.pc.connectionState;
+          const iState = entry.pc.iceConnectionState;
+          if (cState === 'connected' || iState === 'connected' || iState === 'completed') {
+            continue;
+          }
+          if (me.id < peerId || !entry.pc.remoteDescription) {
+            void createOfferForPeer(channelId, peerId, entry, {
+              iceRestart: true,
+              kind: 'renegotiate',
+            });
+          }
+        }
+      }, CONNECTION_WATCHDOG_MS);
+    },
+    [createOfferForPeer],
+  );
+
+  // Keep Cloud Sync call document fresh while participating (every 20_000 ms)
   useEffect(() => {
     if (!isCloudMode || !householdId || !currentCallChannelId) return;
     const timer = window.setInterval(() => {
@@ -668,6 +1036,11 @@ export function useCallManager({
     if (activeCallsByChannel[currentCallChannelId]) return;
     if (joiningCallRef.current) return;
 
+    if (callConfirmedInSnapshotRef.current || hadRemoteParticipantRef.current) {
+      endActiveCallFromRemote(false);
+      return;
+    }
+
     const elapsed = Date.now() - callJoinedAtRef.current;
     const waitMs = Math.max(1200, POST_JOIN_GRACE_MS - elapsed);
     const timer = window.setTimeout(() => {
@@ -677,82 +1050,22 @@ export function useCallManager({
         !joiningCallRef.current &&
         !activeCallsByChannelRef.current[activeId]
       ) {
-        stopAllMediaAndPeers();
-        currentCallChannelIdRef.current = null;
-        setCurrentCallChannelId(null);
-        setIsMinimized(false);
-        setCallStartedAt(null);
+        endActiveCallFromRemote(false);
       }
     }, waitMs);
 
     return () => {
       window.clearTimeout(timer);
     };
-  }, [activeCallsByChannel, currentCallChannelId, stopAllMediaAndPeers]);
+  }, [activeCallsByChannel, currentCallChannelId, endActiveCallFromRemote]);
 
-  // Synchronize peer connections whenever participant list in current call changes
+  // Synchronize peer connections whenever participant list in current call changes (gated during join handshake)
   useEffect(() => {
-    if (!currentCallChannelId || !currentMember) return;
+    if (!currentCallChannelId || !currentMember || joiningCallRef.current) return;
     const call = activeCallsByChannel[currentCallChannelId];
     if (!call) return;
-
-    const myId = currentMember.id;
-    const remoteParticipantIds = new Set(
-      call.participants.filter((p) => p.memberId !== myId).map((p) => p.memberId),
-    );
-
-    if (remoteParticipantIds.size > 0) {
-      stopRingtone();
-    }
-
-    // Close peers who left
-    for (const peerId of Array.from(peersRef.current.keys())) {
-      if (!remoteParticipantIds.has(peerId)) {
-        closePeer(peerId);
-      }
-    }
-
-    // Connect to new peers (deterministic glare-free rule: lexicographically smaller ID initiates offer)
-    for (const peerId of remoteParticipantIds) {
-      const alreadyExists = peersRef.current.has(peerId);
-      const entry = ensurePeerConnection(currentCallChannelId, peerId);
-      if (!alreadyExists && myId < peerId) {
-        void createOfferForPeer(currentCallChannelId, peerId, entry);
-      }
-    }
-  }, [
-    activeCallsByChannel,
-    closePeer,
-    createOfferForPeer,
-    currentCallChannelId,
-    currentMember,
-    ensurePeerConnection,
-  ]);
-
-  // Automatic signaling retry / ICE restart if stuck in "connecting" for >6s
-  useEffect(() => {
-    if (!currentCallChannelId || !currentMember || connectionState !== 'connecting') return;
-    const myId = currentMember.id;
-    const timer = window.setInterval(() => {
-      const chId = currentCallChannelIdRef.current;
-      if (!chId) return;
-      for (const [peerId, entry] of peersRef.current.entries()) {
-        const cState = entry.pc.connectionState;
-        const iState = entry.pc.iceConnectionState;
-        if (cState === 'connected' || iState === 'connected' || iState === 'completed') {
-          continue;
-        }
-        // Impolite peer always drives periodic retries; polite peer also kicks in if it never got an offer
-        if (myId < peerId || !entry.pc.remoteDescription) {
-          void createOfferForPeer(chId, peerId, entry, true);
-        }
-      }
-    }, SIGNAL_RETRY_INTERVAL_MS);
-
-    return () => {
-      window.clearInterval(timer);
-    };
-  }, [connectionState, createOfferForPeer, currentCallChannelId, currentMember]);
+    syncPeerMesh(currentCallChannelId, call);
+  }, [activeCallsByChannel, currentCallChannelId, currentMember, syncPeerMesh]);
 
   // Keep Android screen awake while ringing or in an active call
   useEffect(() => {
@@ -763,7 +1076,7 @@ export function useCallManager({
     };
   }, [currentCallChannelId, incomingCall]);
 
-  // Incoming ringtone, ongoing Android call notification, and missed-call alert lifecycle
+  // Incoming ringtone, vibration, heads-up Android call notification, and missed-call alert lifecycle
   useEffect(() => {
     if (incomingCall && !currentCallChannelId) {
       startRingtone('incoming');
@@ -822,6 +1135,26 @@ export function useCallManager({
     }
   }, [incomingCall, currentCallChannelId]);
 
+  const acquireCameraStreamWithFallback = useCallback(
+    async (
+      desiredFacing: 'user' | 'environment',
+      audioConstraints: MediaTrackConstraints | false,
+    ): Promise<MediaStream> => {
+      try {
+        return await navigator.mediaDevices.getUserMedia({
+          audio: audioConstraints,
+          video: getPrimaryVideoConstraints(desiredFacing),
+        });
+      } catch {
+        return await navigator.mediaDevices.getUserMedia({
+          audio: audioConstraints,
+          video: getFallbackVideoConstraints(desiredFacing),
+        });
+      }
+    },
+    [],
+  );
+
   const acquireLocalMedia = useCallback(
     async (mode: CallMediaMode, desiredFacing: 'user' | 'environment' = 'user') => {
       if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
@@ -836,10 +1169,7 @@ export function useCallManager({
 
       if (mode === 'video') {
         try {
-          const stream = await navigator.mediaDevices.getUserMedia({
-            audio: audioConstraints,
-            video: getVideoConstraints(desiredFacing),
-          });
+          const stream = await acquireCameraStreamWithFallback(desiredFacing, audioConstraints);
           return {stream, hasVideo: stream.getVideoTracks().length > 0};
         } catch {
           // Graceful fallback to audio-only if camera fails on a device without camera permission
@@ -858,13 +1188,24 @@ export function useCallManager({
       });
       return {stream, hasVideo: false};
     },
-    [onNotice],
+    [acquireCameraStreamWithFallback, onNotice],
   );
 
   const leaveCall = useCallback(
     async (playTone = true) => {
       const chId = currentCallChannelIdRef.current;
       const me = currentMemberRef.current;
+      const existingCall = chId ? activeCallsByChannelRef.current[chId] || null : null;
+
+      // Synchronously tombstone this call & start 5-second temporary cooldown BEFORE clearing currentCallChannelId
+      if (chId) {
+        recordEndedCallAndCooldown(chId, existingCall, {
+          optimisticRemove: !existingCall || existingCall.participants.length <= 2,
+        });
+      }
+      lastRingingCallRef.current = null;
+
+      // Clear UI call state immediately before disposing PeerConnections/tracks
       currentCallChannelIdRef.current = null;
       setCurrentCallChannelId(null);
       setIsMinimized(false);
@@ -888,9 +1229,14 @@ export function useCallManager({
         sendWsJsonRef.current({type: 'call:leave', channelId: chId});
       }
     },
-    [stopAllMediaAndPeers],
+    [recordEndedCallAndCooldown, stopAllMediaAndPeers],
   );
 
+  // Race-free call start/join sequence matching Datapad:
+  // 1) Stop ringtone & cancel notification, set joiningCallRef = true, clear buffers & bump generation
+  // 2) Await local media BEFORE touching Firestore
+  // 3) Attach Firestore signal listener BEFORE startOrJoinCloudCall (buffering early signals)
+  // 4) After join succeeds: set joiningCallRef = false, sync mesh, drain early signals, arm 5s watchdog
   const startOrJoinCall = useCallback(
     async (channel: Channel, mode: CallMediaMode) => {
       const me = currentMemberRef.current;
@@ -900,9 +1246,20 @@ export function useCallManager({
         return;
       }
 
+      // Single-flight guard: ignore duplicate taps while a join handshake is already underway
+      if (joiningCallRef.current) {
+        return;
+      }
+
       // If already in this call, simply expand it
       if (currentCallChannelIdRef.current === channel.id) {
         setIsMinimized(false);
+        return;
+      }
+
+      // Temporary 5-second post-hang-up block on this channel so teardown finishes cleanly
+      const cooldownEnd = channelCooldownUntilRef.current[channel.id] || 0;
+      if (cooldownEnd > Date.now()) {
         return;
       }
 
@@ -927,15 +1284,35 @@ export function useCallManager({
         handledCallKeyRef.current = `${existing.channelId}:${existing.startedAt}`;
       }
 
+      // Step 1: Stop ringtone/notification, enter join gate, reset buffers & generation
       setCallError(null);
       setHiddenIncomingKey(null);
       stopRingtone();
       cancelIncomingCallNotification();
       joiningCallRef.current = true;
+      setIsJoiningCall(true);
+      hadRemoteParticipantRef.current = false;
+      callConfirmedInSnapshotRef.current = false;
+      pendingEarlySignalsRef.current = [];
+      initiatedPeerIdsRef.current.clear();
+      sessionGenerationRef.current += 1;
+      const myGeneration = sessionGenerationRef.current;
       callJoinedAtRef.current = Date.now();
 
       try {
+        // Step 2: Acquire local media COMPLETELY before touching Firestore or creating PeerConnections
         const {stream, hasVideo} = await acquireLocalMedia(mode, 'user');
+        if (myGeneration !== sessionGenerationRef.current) {
+          for (const t of stream.getTracks()) {
+            try {
+              t.stop();
+            } catch {
+              // Ignore
+            }
+          }
+          return;
+        }
+
         localStreamRef.current = stream;
         cameraTrackRef.current = stream.getVideoTracks()[0] || null;
         setLocalStream(stream);
@@ -955,10 +1332,27 @@ export function useCallManager({
         }
 
         const effectiveMode: CallMediaMode = hasVideo ? 'video' : mode;
+        let joinedCall: ActiveCallInfo;
+
         if (isCloudModeRef.current) {
           const hhId = householdIdRef.current;
           if (!hhId) throw new Error('Cloud household is not connected.');
-          const created = await startOrJoinCloudCall({
+
+          // Step 3: Attach Firestore signals listener BEFORE calling startOrJoinCloudCall
+          if (signalUnsubRef.current) {
+            try {
+              signalUnsubRef.current();
+            } catch {
+              // Ignore
+            }
+            signalUnsubRef.current = null;
+          }
+          signalUnsubRef.current = subscribeCloudCallSignals(hhId, channel.id, me.id, (signal) => {
+            if (myGeneration !== sessionGenerationRef.current) return;
+            handleIncomingSignal(signal);
+          });
+
+          joinedCall = await startOrJoinCloudCall({
             householdId: hhId,
             channel,
             member: me,
@@ -966,8 +1360,9 @@ export function useCallManager({
             muted: false,
             cameraOff: !hasVideo,
           });
+          if (myGeneration !== sessionGenerationRef.current) return;
           callJoinedAtRef.current = Date.now();
-          setActiveCallsByChannel((prev) => ({...prev, [channel.id]: created}));
+          setActiveCallsByChannel((prev) => ({...prev, [channel.id]: joinedCall}));
         } else {
           const sent = sendWsJsonRef.current({
             type: existing ? 'call:join' : 'call:start',
@@ -979,8 +1374,7 @@ export function useCallManager({
           if (!sent) {
             throw new Error('Home Server connection is offline. Reconnect to start a call.');
           }
-          // Optimistically seed call state until server echoes call:updated
-          const optimistic: ActiveCallInfo = existing
+          joinedCall = existing
             ? {
                 ...existing,
                 mode: effectiveMode === 'video' ? 'video' : existing.mode,
@@ -1017,24 +1411,48 @@ export function useCallManager({
                   },
                 ],
               };
-          setActiveCallsByChannel((prev) => ({...prev, [channel.id]: optimistic}));
+          setActiveCallsByChannel((prev) => ({...prev, [channel.id]: joinedCall}));
         }
+
+        // Step 4: Release join gate, sync peer mesh immediately, drain early buffered signals, arm 5s watchdog
+        joiningCallRef.current = false;
+        setIsJoiningCall(false);
+        syncPeerMesh(channel.id, joinedCall);
+
+        const buffered = pendingEarlySignalsRef.current.splice(0);
+        for (const sig of buffered) {
+          handleIncomingSignal(sig);
+        }
+
+        armConnectionWatchdog(channel.id, myGeneration);
       } catch (err) {
         console.warn('[Howl Call] startOrJoinCall failed:', err);
-        stopAllMediaAndPeers();
         currentCallChannelIdRef.current = null;
         setCurrentCallChannelId(null);
         setCallStartedAt(null);
+        stopAllMediaAndPeers();
         const message = mapMediaError(err);
         setCallError(message);
         onNotice?.(message);
       } finally {
-        joiningCallRef.current = false;
+        if (myGeneration === sessionGenerationRef.current) {
+          joiningCallRef.current = false;
+          setIsJoiningCall(false);
+        }
       }
     },
-    [acquireLocalMedia, leaveCall, onNotice, stopAllMediaAndPeers],
+    [
+      acquireLocalMedia,
+      armConnectionWatchdog,
+      handleIncomingSignal,
+      leaveCall,
+      onNotice,
+      stopAllMediaAndPeers,
+      syncPeerMesh,
+    ],
   );
 
+  // Synthesize a fallback Channel object if Accept/Decline happens before the channels list finishes syncing
   const resolveIncomingChannel = useCallback((call: ActiveCallInfo): Channel => {
     const existingCh = channelsRef.current.find((c) => c.id === call.channelId);
     if (existingCh) return existingCh;
@@ -1076,12 +1494,13 @@ export function useCallManager({
 
   const declineCallTarget = useCallback(
     async (target: ActiveCallInfo) => {
-      const dismissKey = `${target.channelId}:${target.startedAt}`;
-      handledCallKeyRef.current = dismissKey;
+      recordEndedCallAndCooldown(target.channelId, target, {
+        optimisticRemove: target.channelType === 'dm',
+      });
+      lastRingingCallRef.current = null;
       setHiddenIncomingKey(null);
       stopRingtone();
       cancelIncomingCallNotification();
-      setDismissedCallKeys((prev) => ({...prev, [dismissKey]: Date.now()}));
 
       const ch = resolveIncomingChannel(target);
 
@@ -1094,12 +1513,12 @@ export function useCallManager({
         sendWsJsonRef.current({type: 'call:decline', channelId: ch.id});
       }
     },
-    [resolveIncomingChannel],
+    [recordEndedCallAndCooldown, resolveIncomingChannel],
   );
 
   const acceptIncomingCall = useCallback(
     async (mode: CallMediaMode) => {
-      if (!incomingCall) return;
+      if (!incomingCall || joiningCallRef.current) return;
       await acceptCallTarget(incomingCall, mode);
     },
     [acceptCallTarget, incomingCall],
@@ -1110,9 +1529,12 @@ export function useCallManager({
     await declineCallTarget(incomingCall);
   }, [declineCallTarget, incomingCall]);
 
-  // Execute Answer / Decline / Open actions triggered from Android notification buttons
+  // Execute Answer / Decline / Open actions triggered from Android notification buttons & BroadcastReceiver
   const executeNativeCallAction = useCallback(
     (payload: NativeCallAction, targetCall: ActiveCallInfo) => {
+      if (payload.action !== 'decline' && isCallBlockedOrTombstoned(targetCall)) {
+        return;
+      }
       if (payload.action === 'open') {
         setHiddenIncomingKey(null);
         onOpenChannelRef.current?.(targetCall.channelId);
@@ -1127,11 +1549,24 @@ export function useCallManager({
         void declineCallTarget(targetCall);
       }
     },
-    [acceptCallTarget, declineCallTarget],
+    [acceptCallTarget, declineCallTarget, isCallBlockedOrTombstoned],
   );
 
   const handleNativeCallAction = useCallback(
     (payload: NativeCallAction) => {
+      if (
+        payload.action !== 'decline' &&
+        payload.channelId &&
+        (channelCooldownUntilRef.current[payload.channelId] || 0) > Date.now()
+      ) {
+        cancelIncomingCallNotification();
+        return;
+      }
+      if (payload.action !== 'open') {
+        stopRingtone();
+      } else {
+        setHiddenIncomingKey(null);
+      }
       cancelIncomingCallNotification();
       const calls = activeCallsByChannelRef.current;
       const targetCall =
@@ -1140,6 +1575,10 @@ export function useCallManager({
         null;
 
       if (targetCall) {
+        if (payload.action !== 'decline' && isCallBlockedOrTombstoned(targetCall)) {
+          pendingNativeActionRef.current = null;
+          return;
+        }
         pendingNativeActionRef.current = null;
         executeNativeCallAction(payload, targetCall);
         return;
@@ -1151,7 +1590,7 @@ export function useCallManager({
         onOpenChannelRef.current?.(payload.channelId);
       }
     },
-    [executeNativeCallAction],
+    [executeNativeCallAction, isCallBlockedOrTombstoned],
   );
 
   // Fulfill queued native Android notification action as soon as the active call snapshot arrives
@@ -1170,23 +1609,27 @@ export function useCallManager({
     executeNativeCallAction(pending, targetCall);
   }, [activeCallsByChannel, executeNativeCallAction, incomingCall]);
 
-  // Manual reconnect trigger (forces fresh ICE restart across all peers in the active call)
+  // Manual reconnect trigger (forces fresh ICE restart renegotiation across all peers)
   const reconnectCall = useCallback(() => {
     const chId = currentCallChannelIdRef.current;
     if (!chId) return;
     for (const [peerId, entry] of peersRef.current.entries()) {
-      void createOfferForPeer(chId, peerId, entry, true);
+      void createOfferForPeer(chId, peerId, entry, {
+        iceRestart: true,
+        kind: 'renegotiate',
+      });
     }
     onNotice?.('Reconnecting call audio and video…');
   }, [createOfferForPeer, onNotice]);
 
+  // Upgrade audio-only recvonly video transceiver to sendrecv mid-call or swap active video tracks cleanly
   const replaceOrAddVideoTrackAcrossPeers = useCallback(
     async (newTrack: MediaStreamTrack | null) => {
       const chId = currentCallChannelIdRef.current;
       const stream = localStreamRef.current;
+      const generation = sessionGenerationRef.current;
       if (!stream || !chId) return;
 
-      // Update local MediaStream video tracks
       for (const oldTrack of stream.getVideoTracks()) {
         stream.removeTrack(oldTrack);
       }
@@ -1199,21 +1642,34 @@ export function useCallManager({
       setLocalStream(refreshedLocal);
 
       for (const [peerId, entry] of peersRef.current.entries()) {
-        const videoSender = entry.pc
-          .getSenders()
+        if (generation !== sessionGenerationRef.current || entry.pc.signalingState === 'closed') {
+          return;
+        }
+        const videoTransceiver = entry.pc
+          .getTransceivers()
           .find(
-            (s) =>
-              s.track?.kind === 'video' ||
-              (!s.track &&
-                entry.pc
-                  .getTransceivers()
-                  .some((t) => t.sender === s && t.receiver.track?.kind === 'video')),
+            (t) =>
+              t.receiver?.track?.kind === 'video' || t.sender?.track?.kind === 'video',
           );
-        if (videoSender) {
-          await videoSender.replaceTrack(newTrack).catch(() => {});
+
+        if (videoTransceiver) {
+          const wasRecvOnly = videoTransceiver.direction === 'recvonly';
+          if (newTrack) {
+            if (videoTransceiver.direction !== 'sendrecv') {
+              videoTransceiver.direction = 'sendrecv';
+            }
+            await videoTransceiver.sender.replaceTrack(newTrack).catch(() => {});
+            applyVideoCodecPreferences(entry.pc);
+            if (wasRecvOnly) {
+              await createOfferForPeer(chId, peerId, entry, {kind: 'renegotiate'});
+            }
+          } else {
+            await videoTransceiver.sender.replaceTrack(null).catch(() => {});
+          }
         } else if (newTrack) {
           entry.pc.addTrack(newTrack, refreshedLocal);
-          await createOfferForPeer(chId, peerId, entry);
+          applyVideoCodecPreferences(entry.pc);
+          await createOfferForPeer(chId, peerId, entry, {kind: 'renegotiate'});
         }
       }
     },
@@ -1237,6 +1693,7 @@ export function useCallManager({
     if (screenStreamRef.current) {
       for (const track of screenStreamRef.current.getTracks()) {
         try {
+          track.enabled = false;
           track.stop();
         } catch {
           // Ignore stop errors
@@ -1261,16 +1718,16 @@ export function useCallManager({
   const toggleCamera = useCallback(async () => {
     const chId = currentCallChannelIdRef.current;
     const stream = localStreamRef.current;
+    const generation = sessionGenerationRef.current;
     if (!chId || !stream) return;
 
-    // If screen sharing, stop screen sharing first when toggling camera
     if (isScreenSharingRef.current) {
       await stopScreenShare();
+      if (generation !== sessionGenerationRef.current) return;
     }
 
     const turningOn = cameraOffRef.current;
     if (!turningOn) {
-      // Turn camera off
       if (cameraTrackRef.current) {
         cameraTrackRef.current.enabled = false;
       }
@@ -1282,7 +1739,6 @@ export function useCallManager({
       return;
     }
 
-    // Turn camera on: reuse existing live track or acquire a new one
     if (cameraTrackRef.current && cameraTrackRef.current.readyState === 'live') {
       cameraTrackRef.current.enabled = true;
       if (!stream.getVideoTracks().some((t) => t.id === cameraTrackRef.current?.id)) {
@@ -1296,9 +1752,11 @@ export function useCallManager({
     }
 
     try {
-      const videoStream = await navigator.mediaDevices.getUserMedia({
-        video: getVideoConstraints(facingMode),
-      });
+      const videoStream = await acquireCameraStreamWithFallback(facingMode, false);
+      if (generation !== sessionGenerationRef.current) {
+        for (const t of videoStream.getTracks()) t.stop();
+        return;
+      }
       const newTrack = videoStream.getVideoTracks()[0];
       if (!newTrack) throw new Error('No camera video track available.');
       cameraTrackRef.current = newTrack;
@@ -1310,19 +1768,30 @@ export function useCallManager({
       setCallError(msg);
       onNotice?.(msg);
     }
-  }, [facingMode, onNotice, publishMediaState, replaceOrAddVideoTrackAcrossPeers, stopScreenShare]);
+  }, [
+    acquireCameraStreamWithFallback,
+    facingMode,
+    onNotice,
+    publishMediaState,
+    replaceOrAddVideoTrackAcrossPeers,
+    stopScreenShare,
+  ]);
 
   const flipCamera = useCallback(async () => {
     const chId = currentCallChannelIdRef.current;
+    const generation = sessionGenerationRef.current;
     if (!chId || cameraOffRef.current || isScreenSharingRef.current) return;
     const nextFacing: 'user' | 'environment' = facingMode === 'user' ? 'environment' : 'user';
     try {
       if (cameraTrackRef.current) {
+        cameraTrackRef.current.enabled = false;
         cameraTrackRef.current.stop();
       }
-      const nextStream = await navigator.mediaDevices.getUserMedia({
-        video: getVideoConstraints(nextFacing),
-      });
+      const nextStream = await acquireCameraStreamWithFallback(nextFacing, false);
+      if (generation !== sessionGenerationRef.current) {
+        for (const t of nextStream.getTracks()) t.stop();
+        return;
+      }
       const newTrack = nextStream.getVideoTracks()[0];
       if (!newTrack) return;
       cameraTrackRef.current = newTrack;
@@ -1331,10 +1800,11 @@ export function useCallManager({
     } catch {
       onNotice?.('Could not switch camera on this device.');
     }
-  }, [facingMode, onNotice, replaceOrAddVideoTrackAcrossPeers]);
+  }, [acquireCameraStreamWithFallback, facingMode, onNotice, replaceOrAddVideoTrackAcrossPeers]);
 
   const toggleScreenShare = useCallback(async () => {
     const chId = currentCallChannelIdRef.current;
+    const generation = sessionGenerationRef.current;
     if (!chId || !canScreenShare) return;
 
     if (isScreenSharingRef.current) {
@@ -1347,6 +1817,10 @@ export function useCallManager({
         video: {frameRate: {ideal: 20, max: 30}},
         audio: false,
       });
+      if (generation !== sessionGenerationRef.current) {
+        for (const t of displayStream.getTracks()) t.stop();
+        return;
+      }
       const screenTrack = displayStream.getVideoTracks()[0];
       if (!screenTrack) return;
       screenStreamRef.current = displayStream;
@@ -1366,23 +1840,36 @@ export function useCallManager({
     }
   }, [canScreenShare, onNotice, publishMediaState, replaceOrAddVideoTrackAcrossPeers, stopScreenShare]);
 
-  // Cloud Sync callback receiver with 6s post-join grace window against transient snapshot gaps
+  // Cloud Sync callback receiver — filters tombstoned/cooled-down calls and ends instantaneously once confirmed
   const setCloudCalls = useCallback(
     (callsByChannel: Record<string, ActiveCallInfo>) => {
-      setActiveCallsByChannel(callsByChannel);
       const activeId = currentCallChannelIdRef.current;
-      const withinPostJoinGrace = Date.now() - callJoinedAtRef.current < POST_JOIN_GRACE_MS;
-      if (activeId && !joiningCallRef.current && !withinPostJoinGrace && !callsByChannel[activeId]) {
-        // Call was ended remotely (e.g. DM partner declined our outgoing call)
-        stopAllMediaAndPeers();
-        currentCallChannelIdRef.current = null;
-        setCurrentCallChannelId(null);
-        setIsMinimized(false);
-        setCallStartedAt(null);
-        playCallEndedTone();
+      const filtered: Record<string, ActiveCallInfo> = {};
+      for (const [chId, call] of Object.entries(callsByChannel)) {
+        if (chId !== activeId && isCallBlockedOrTombstoned(call)) {
+          continue;
+        }
+        filtered[chId] = call;
+      }
+
+      setActiveCallsByChannel(filtered);
+      if (!activeId || joiningCallRef.current) return;
+
+      if (filtered[activeId]) {
+        callConfirmedInSnapshotRef.current = true;
+        return;
+      }
+
+      const withinPostJoinGrace =
+        !callConfirmedInSnapshotRef.current &&
+        !hadRemoteParticipantRef.current &&
+        Date.now() - callJoinedAtRef.current < POST_JOIN_GRACE_MS;
+
+      if (!withinPostJoinGrace) {
+        endActiveCallFromRemote(false);
       }
     },
-    [stopAllMediaAndPeers],
+    [endActiveCallFromRemote, isCallBlockedOrTombstoned],
   );
 
   // Home Server WebSocket event receiver
@@ -1392,16 +1879,28 @@ export function useCallManager({
       const channelById = new Map(channelsRef.current.map((c) => [c.id, c]));
 
       if (event.type === 'call:state') {
+        const activeId = currentCallChannelIdRef.current;
         const next: Record<string, ActiveCallInfo> = {};
         for (const call of event.calls) {
           const ch = channelById.get(call.channelId);
           if (!ch || isChannelAccessibleToMember(ch, me?.id || null)) {
             if (call.participants.length > 0) {
+              if (call.channelId !== activeId && isCallBlockedOrTombstoned(call)) {
+                continue;
+              }
               next[call.channelId] = call;
             }
           }
         }
         setActiveCallsByChannel(next);
+
+        if (activeId && !joiningCallRef.current) {
+          if (next[activeId]) {
+            callConfirmedInSnapshotRef.current = true;
+          } else if (callConfirmedInSnapshotRef.current || hadRemoteParticipantRef.current) {
+            endActiveCallFromRemote(false);
+          }
+        }
         return;
       }
 
@@ -1409,9 +1908,12 @@ export function useCallManager({
         const ch = channelById.get(event.channelId);
         if (ch && !isChannelAccessibleToMember(ch, me?.id || null)) return;
 
+        const isCurrent = currentCallChannelIdRef.current === event.channelId;
+        const blocked = Boolean(event.call && !isCurrent && isCallBlockedOrTombstoned(event.call));
+
         setActiveCallsByChannel((prev) => {
           const next = {...prev};
-          if (!event.call || event.call.participants.length === 0) {
+          if (!event.call || event.call.participants.length === 0 || blocked) {
             delete next[event.channelId];
           } else {
             next[event.channelId] = event.call;
@@ -1419,18 +1921,18 @@ export function useCallManager({
           return next;
         });
 
-        if (
-          !joiningCallRef.current &&
-          currentCallChannelIdRef.current === event.channelId &&
-          (!event.call ||
-            (me && !event.call.participants.some((p) => p.memberId === me.id)))
-        ) {
-          stopAllMediaAndPeers();
-          currentCallChannelIdRef.current = null;
-          setCurrentCallChannelId(null);
-          setIsMinimized(false);
-          setCallStartedAt(null);
-          playCallEndedTone();
+        if (!joiningCallRef.current && isCurrent) {
+          if (!event.call || (me && !event.call.participants.some((p) => p.memberId === me.id))) {
+            endActiveCallFromRemote(false);
+          } else if (me) {
+            callConfirmedInSnapshotRef.current = true;
+            const remoteCount = event.call.participants.filter((p) => p.memberId !== me.id).length;
+            if (remoteCount > 0) {
+              hadRemoteParticipantRef.current = true;
+            } else if (hadRemoteParticipantRef.current) {
+              endActiveCallFromRemote(true);
+            }
+          }
         }
         return;
       }
@@ -1449,21 +1951,21 @@ export function useCallManager({
         handleIncomingSignal(event.signal);
       }
     },
-    [handleIncomingSignal, onNotice, stopAllMediaAndPeers],
+    [endActiveCallFromRemote, handleIncomingSignal, isCallBlockedOrTombstoned, onNotice],
   );
 
   // Clean up calls when switching modes, signing out, closing tab, or unmounting
   useEffect(() => {
     if (!currentMember) {
-      stopAllMediaAndPeers();
-      cancelIncomingCallNotification();
-      setNativeCallWakeLock(false);
       currentCallChannelIdRef.current = null;
       setCurrentCallChannelId(null);
       setActiveCallsByChannel({});
       setIsMinimized(false);
       setHiddenIncomingKey(null);
       setCallStartedAt(null);
+      cancelIncomingCallNotification();
+      setNativeCallWakeLock(false);
+      stopAllMediaAndPeers();
     }
   }, [currentMember, stopAllMediaAndPeers]);
 
@@ -1488,6 +1990,10 @@ export function useCallManager({
     };
     window.addEventListener('beforeunload', handleUnload);
     return () => {
+      for (const timerId of cooldownTimersRef.current.values()) {
+        window.clearTimeout(timerId);
+      }
+      cooldownTimersRef.current.clear();
       window.removeEventListener('beforeunload', handleUnload);
       handleUnload();
     };
@@ -1500,6 +2006,9 @@ export function useCallManager({
     incomingCall,
     isIncomingModalHidden,
     isMinimized,
+    isJoiningCall,
+    channelCooldownUntil,
+    isChannelInCallCooldown,
     callStartedAt,
     localStream,
     remoteStreams,

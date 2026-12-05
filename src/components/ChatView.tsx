@@ -98,6 +98,7 @@ interface ChatViewProps {
   uploadProgress?: UploadProgressInfo | null;
   activeCall?: ActiveCallInfo | null;
   isInThisCall?: boolean;
+  callCooldownActive?: boolean;
   onStartCall?: (mode: CallMediaMode) => void;
   onOpenActiveCall?: () => void;
   onResolveCloudAttachment?: (attachmentId: string) => Promise<string | null>;
@@ -128,6 +129,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   uploadProgress = null,
   activeCall = null,
   isInThisCall = false,
+  callCooldownActive = false,
   onStartCall,
   onOpenActiveCall,
   onResolveCloudAttachment,
@@ -1103,6 +1105,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
             <>
               <button
                 type="button"
+                disabled={callCooldownActive && !isInThisCall}
                 onClick={() => {
                   playCue('tap');
                   if (isInThisCall && onOpenActiveCall) {
@@ -1112,8 +1115,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   }
                 }}
                 aria-label="Start voice call"
-                title="Voice call"
-                className={`min-h-[44px] min-w-[44px] theme-control flex items-center justify-center transition-colors shrink-0 ${
+                title={callCooldownActive && !isInThisCall ? 'Finishing previous call…' : 'Voice call'}
+                className={`min-h-[44px] min-w-[44px] theme-control flex items-center justify-center transition-colors shrink-0 disabled:opacity-45 disabled:cursor-not-allowed ${
                   activeCall
                     ? 'bg-accent-soft text-accent-ink'
                     : 'text-muted hover:bg-subtle hover:text-accent-ink'
@@ -1123,6 +1126,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
               </button>
               <button
                 type="button"
+                disabled={callCooldownActive && !isInThisCall}
                 onClick={() => {
                   playCue('tap');
                   if (isInThisCall && onOpenActiveCall) {
@@ -1132,8 +1136,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   }
                 }}
                 aria-label="Start video call"
-                title="Video call"
-                className={`min-h-[44px] min-w-[44px] theme-control flex items-center justify-center transition-colors shrink-0 ${
+                title={callCooldownActive && !isInThisCall ? 'Finishing previous call…' : 'Video call'}
+                className={`min-h-[44px] min-w-[44px] theme-control flex items-center justify-center transition-colors shrink-0 disabled:opacity-45 disabled:cursor-not-allowed ${
                   activeCall
                     ? 'bg-accent-soft text-accent-ink'
                     : 'text-muted hover:bg-subtle hover:text-accent-ink'
@@ -1214,22 +1218,24 @@ export const ChatView: React.FC<ChatViewProps> = ({
               <>
                 <button
                   type="button"
+                  disabled={callCooldownActive}
                   onClick={() => {
                     playCue('tap');
                     onStartCall('audio');
                   }}
-                  className="min-h-[36px] px-3 theme-control bg-surface border border-edge text-ink text-xs font-semibold hover:bg-subtle inline-flex items-center gap-1.5 transition-colors"
+                  className="min-h-[36px] px-3 theme-control bg-surface border border-edge text-ink text-xs font-semibold hover:bg-subtle inline-flex items-center gap-1.5 transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
                 >
                   <Phone className="w-3.5 h-3.5 text-accent-ink" />
                   <span>Join Voice</span>
                 </button>
                 <button
                   type="button"
+                  disabled={callCooldownActive}
                   onClick={() => {
                     playCue('tap');
                     onStartCall('video');
                   }}
-                  className="min-h-[36px] px-3 theme-control bg-accent text-on-accent text-xs font-semibold hover:bg-accent-hover inline-flex items-center gap-1.5 transition-colors"
+                  className="min-h-[36px] px-3 theme-control bg-accent text-on-accent text-xs font-semibold hover:bg-accent-hover inline-flex items-center gap-1.5 transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
                 >
                   <Video className="w-3.5 h-3.5" />
                   <span>Join Video</span>

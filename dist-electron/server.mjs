@@ -958,7 +958,7 @@ function removeMemberFromActiveCalls(memberId, force = false) {
     call.participants = call.participants.filter((p) => p.memberId !== memberId);
     if (call.participants.length === before) continue;
     const ch = state.channels.find((c) => c.id === channelId);
-    if (call.participants.length === 0) {
+    if (call.participants.length === 0 || before >= 2 && call.participants.length <= 1) {
       activeCalls.delete(channelId);
       if (ch) broadcastCallUpdate(ch, null);
     } else {
@@ -3160,8 +3160,9 @@ wss.on("connection", (ws) => {
         const channel = state.channels.find((c) => c.id === channelId);
         const call = activeCalls.get(channelId);
         if (!channel || !call || !canAccessChannel(channel, conn.memberId)) return;
+        const before = call.participants.length;
         call.participants = call.participants.filter((p) => p.memberId !== conn.memberId);
-        if (call.participants.length === 0) {
+        if (call.participants.length === 0 || before >= 2 && call.participants.length <= 1) {
           activeCalls.delete(channelId);
           broadcastCallUpdate(channel, null);
         } else {

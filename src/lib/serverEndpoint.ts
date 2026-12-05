@@ -32,6 +32,14 @@ export interface AndroidNativeBridge {
   notifyMissedCall?: (title: string, body: string, channelId: string) => void;
   consumePendingCallAction?: () => string;
   setCallWakeLock?: (active: boolean) => void;
+  startNativeRingtone?: () => void;
+  stopNativeRingtone?: () => void;
+  canDrawOverlays?: () => boolean;
+  requestOverlayPermission?: () => void;
+  isIgnoringBatteryOptimizations?: () => boolean;
+  requestIgnoreBatteryOptimizations?: () => void;
+  setBackgroundCallService?: (active: boolean) => void;
+  bringToFrontForCall?: (channelId: string, mode?: string) => boolean;
   requestNotificationPermission: () => void;
   getNotificationStatus: () => string;
   consumePendingChannel: () => string;

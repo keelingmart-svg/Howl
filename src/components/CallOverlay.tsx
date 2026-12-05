@@ -29,6 +29,7 @@ interface CallOverlayProps {
   currentCall: ActiveCallInfo | null;
   incomingCall: ActiveCallInfo | null;
   isIncomingModalHidden?: boolean;
+  isJoiningCall?: boolean;
   isMinimized: boolean;
   callStartedAt: number | null;
   localStream: MediaStream | null;
@@ -214,6 +215,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
   currentCall,
   incomingCall,
   isIncomingModalHidden = false,
+  isJoiningCall = false,
   isMinimized,
   callStartedAt,
   localStream,
@@ -351,19 +353,21 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
             </button>
             <button
               type="button"
+              disabled={isJoiningCall}
               onClick={() => onAcceptIncoming('audio')}
-              className="min-h-[56px] theme-control bg-subtle border border-edge text-ink flex flex-col items-center justify-center gap-1 text-xs font-semibold hover:bg-accent-soft hover:text-accent-ink active:scale-[0.98] transition-all"
+              className="min-h-[56px] theme-control bg-subtle border border-edge text-ink flex flex-col items-center justify-center gap-1 text-xs font-semibold hover:bg-accent-soft hover:text-accent-ink active:scale-[0.98] transition-all disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <Phone className="w-5 h-5 text-accent-ink" />
-              <span>Voice</span>
+              <span>{isJoiningCall ? 'Joining…' : 'Voice'}</span>
             </button>
             <button
               type="button"
+              disabled={isJoiningCall}
               onClick={() => onAcceptIncoming('video')}
-              className="min-h-[56px] theme-control bg-accent text-on-accent flex flex-col items-center justify-center gap-1 text-xs font-semibold hover:bg-accent-hover active:scale-[0.98] transition-all"
+              className="min-h-[56px] theme-control bg-accent text-on-accent flex flex-col items-center justify-center gap-1 text-xs font-semibold hover:bg-accent-hover active:scale-[0.98] transition-all disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <Video className="w-5 h-5" />
-              <span>Video</span>
+              <span>{isJoiningCall ? 'Joining…' : 'Video'}</span>
             </button>
           </div>
         </div>
@@ -372,58 +376,62 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
 
     return (
       <>
-        {/* Persistent Global Join Call Banner (always visible across all tabs while call rings) */}
-        <div
-          role="alert"
-          className="shrink-0 z-40 bg-accent text-on-accent px-3 sm:px-5 py-2.5 border-b border-edge flex flex-wrap items-center justify-between gap-2 shadow-md"
-        >
-          <button
-            type="button"
-            onClick={() => onShowIncomingModal?.()}
-            className="flex-1 min-w-[160px] flex items-center gap-2.5 text-left"
+        {/* Top Join Call Banner only renders when the user minimizes the full-screen Answer Call screen */}
+        {isIncomingModalHidden && (
+          <div
+            role="alert"
+            className="shrink-0 z-40 bg-accent text-on-accent px-3 sm:px-5 py-2.5 border-b border-edge flex flex-wrap items-center justify-between gap-2 shadow-md"
           >
-            <span className="w-2.5 h-2.5 rounded-full bg-white animate-ping shrink-0" />
-            <div className="min-w-0">
-              <p className="text-xs sm:text-sm font-semibold truncate">
-                {callTitle} · {incomingCall.mode === 'video' ? 'Video Call' : 'Voice Call'}
-              </p>
-              <p className="text-[11px] opacity-90 truncate">
-                {incomingCall.channelType === 'dm'
-                  ? `${incomingCall.startedByName} is calling — tap to answer`
-                  : `${incomingCall.startedByName} is in a call (${incomingCall.participants.length} joined)`}
-              </p>
-            </div>
-          </button>
+            <button
+              type="button"
+              onClick={() => onShowIncomingModal?.()}
+              className="flex-1 min-w-[160px] flex items-center gap-2.5 text-left"
+            >
+              <span className="w-2.5 h-2.5 rounded-full bg-white animate-ping shrink-0" />
+              <div className="min-w-0">
+                <p className="text-xs sm:text-sm font-semibold truncate">
+                  {callTitle} · {incomingCall.mode === 'video' ? 'Video Call' : 'Voice Call'}
+                </p>
+                <p className="text-[11px] opacity-90 truncate">
+                  {incomingCall.channelType === 'dm'
+                    ? `${incomingCall.startedByName} is calling — tap to answer`
+                    : `${incomingCall.startedByName} is in a call (${incomingCall.participants.length} joined)`}
+                </p>
+              </div>
+            </button>
 
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={() => onAcceptIncoming('audio')}
-              aria-label="Answer with voice"
-              className="min-h-[38px] px-2.5 theme-control bg-white text-black text-xs font-semibold inline-flex items-center gap-1.5 hover:opacity-90 active:scale-[0.98] transition-all"
-            >
-              <Phone className="w-3.5 h-3.5" />
-              <span>Voice</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => onAcceptIncoming('video')}
-              aria-label="Answer with video"
-              className="min-h-[38px] px-2.5 theme-control bg-black/25 hover:bg-black/35 text-on-accent text-xs font-semibold inline-flex items-center gap-1.5 active:scale-[0.98] transition-all"
-            >
-              <Video className="w-3.5 h-3.5" />
-              <span>Video</span>
-            </button>
-            <button
-              type="button"
-              onClick={onDeclineIncoming}
-              aria-label="Decline call"
-              className="min-h-[38px] min-w-[38px] theme-control bg-danger text-white flex items-center justify-center hover:opacity-90 active:scale-[0.98] transition-all"
-            >
-              <PhoneOff className="w-4 h-4" />
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                disabled={isJoiningCall}
+                onClick={() => onAcceptIncoming('audio')}
+                aria-label="Answer with voice"
+                className="min-h-[38px] px-2.5 theme-control bg-white text-black text-xs font-semibold inline-flex items-center gap-1.5 hover:opacity-90 active:scale-[0.98] transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                <Phone className="w-3.5 h-3.5" />
+                <span>Voice</span>
+              </button>
+              <button
+                type="button"
+                disabled={isJoiningCall}
+                onClick={() => onAcceptIncoming('video')}
+                aria-label="Answer with video"
+                className="min-h-[38px] px-2.5 theme-control bg-black/25 hover:bg-black/35 text-on-accent text-xs font-semibold inline-flex items-center gap-1.5 active:scale-[0.98] transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                <Video className="w-3.5 h-3.5" />
+                <span>Video</span>
+              </button>
+              <button
+                type="button"
+                onClick={onDeclineIncoming}
+                aria-label="Decline call"
+                className="min-h-[38px] min-w-[38px] theme-control bg-danger text-white flex items-center justify-center hover:opacity-90 active:scale-[0.98] transition-all"
+              >
+                <PhoneOff className="w-4 h-4" />
+              </button>
+            </div>
           </div>
-        </div>
+        )}
 
         {fullScreenAnswerModal && portalTarget
           ? createPortal(fullScreenAnswerModal, portalTarget)

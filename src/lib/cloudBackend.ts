@@ -50,7 +50,7 @@ const MAX_INLINE_ATTACHMENT_BYTES = 480 * 1024;
 const MAX_CLOUD_UPLOAD_BYTES = 15 * 1024 * 1024; // 15 MB via chunked Firestore storage
 const CLOUD_CHUNK_RAW_BYTES = 420 * 1024; // ~560 KB base64 per chunk (< 1 MiB doc limit)
 const MAX_CALL_PARTICIPANTS = 6;
-const CALL_STALE_WINDOW_MS = 300_000; // Auto-expire abandoned calls with no server update for 5 minutes
+const CALL_STALE_WINDOW_MS = 180_000; // 180s serverTimestamp tolerance window (matches Datapad)
 const CALL_OBSERVED_GRACE_MS = 90_000; // Keep calls alive for 90s after any live Firestore change regardless of clock skew
 const ONLINE_WINDOW_MS = 180_000;
 const TYPING_WINDOW_MS = 9_000;
@@ -362,7 +362,7 @@ function docToMessage(data: DocumentData): ChatMessage {
 
 function docToCallSession(
   data: DocumentData,
-  options?: {skipStaleCheck?: boolean},
+  options?: {skipStaleCheck?: boolean; estimatedUpdatedAt?: unknown},
 ): ActiveCallInfo | null {
   const channelId = String(data.channelId || data.id || '');
   if (!channelId) return null;
@@ -384,21 +384,22 @@ function docToCallSession(
 
   const now = Date.now();
   const startedAt = typeof data.startedAt === 'number' ? data.startedAt : now;
+  const updatedSource = options?.estimatedUpdatedAt ?? data.updatedAt;
   const hasServerTimestamp = Boolean(
-    data.updatedAt instanceof Timestamp ||
-      (data.updatedAt &&
-        typeof data.updatedAt === 'object' &&
-        typeof (data.updatedAt as {toMillis?: unknown}).toMillis === 'function'),
+    updatedSource instanceof Timestamp ||
+      (updatedSource &&
+        typeof updatedSource === 'object' &&
+        typeof (updatedSource as {toMillis?: unknown}).toMillis === 'function'),
   );
-  const serverUpdatedMs = hasServerTimestamp ? toEpochMs(data.updatedAt, now) : now;
+  const serverUpdatedMs = hasServerTimestamp ? toEpochMs(updatedSource, now) : now;
   const rawHeartbeatMs =
     typeof data.lastHeartbeatAt === 'number' && data.lastHeartbeatAt > 0
       ? data.lastHeartbeatAt
       : serverUpdatedMs;
   const lastHeartbeatAt = hasServerTimestamp ? serverUpdatedMs : Math.max(rawHeartbeatMs, startedAt);
 
-  // Only reject as a stale ghost call when BOTH the Firestore server timestamp and client heartbeat
-  // exceed the 5-minute window (avoids false drops from phone-to-phone clock skew or pending local writes).
+  // Never reject live ADDED/MODIFIED or hasPendingWrites snapshots as stale.
+  // On initial load, prefer Firestore server updatedAt (ServerTimestampBehavior.ESTIMATE) with a 180_000 ms window.
   if (
     !options?.skipStaleCheck &&
     hasServerTimestamp &&
@@ -939,7 +940,6 @@ export function subscribeCloudHousehold(
   const emitCalls = () => {
     if (unmounted || !callbacks.onCalls) return;
     const now = Date.now();
-    const accessibleIds = new Set(latestChannels.map((c) => c.id));
     const result: Record<string, ActiveCallInfo> = {};
 
     for (const [chId, call] of sharedCallsMap.entries()) {
@@ -950,8 +950,8 @@ export function subscribeCloudHousehold(
     }
     for (const [chId, call] of dmCallsMap.entries()) {
       if (!isCallFresh(call, now)) continue;
-      const isAllowed =
-        Boolean(call.allowedMemberIds?.includes(currentUid)) || accessibleIds.has(chId);
+      // Authorize new DM calls directly via allowedMemberIds without waiting for channels list sync
+      const isAllowed = Boolean(call.allowedMemberIds?.includes(currentUid));
       if (isAllowed && call.participants.length > 0) {
         result[chId] = call;
       }
@@ -1235,11 +1235,15 @@ export function subscribeCloudHousehold(
           );
           sharedCallsMap.clear();
           for (const d of snap.docs) {
-            const isLiveEvent = sharedCallsInitialized && liveChangedIds.has(d.id);
-            const parsed = docToCallSession(d.data(), {skipStaleCheck: isLiveEvent});
+            const isLiveOrPending =
+              (sharedCallsInitialized && liveChangedIds.has(d.id)) || d.metadata.hasPendingWrites;
+            const parsed = docToCallSession(d.data(), {
+              skipStaleCheck: isLiveOrPending,
+              estimatedUpdatedAt: d.get('updatedAt', {serverTimestamps: 'estimate'}),
+            });
             if (parsed && parsed.channelType !== 'dm') {
               sharedCallsMap.set(parsed.channelId, parsed);
-              recordCallObservation(parsed, isLiveEvent);
+              recordCallObservation(parsed, isLiveOrPending);
             }
           }
           sharedCallsInitialized = true;
@@ -1270,11 +1274,15 @@ export function subscribeCloudHousehold(
           );
           dmCallsMap.clear();
           for (const d of snap.docs) {
-            const isLiveEvent = dmCallsInitialized && liveChangedIds.has(d.id);
-            const parsed = docToCallSession(d.data(), {skipStaleCheck: isLiveEvent});
+            const isLiveOrPending =
+              (dmCallsInitialized && liveChangedIds.has(d.id)) || d.metadata.hasPendingWrites;
+            const parsed = docToCallSession(d.data(), {
+              skipStaleCheck: isLiveOrPending,
+              estimatedUpdatedAt: d.get('updatedAt', {serverTimestamps: 'estimate'}),
+            });
             if (parsed && parsed.allowedMemberIds?.includes(currentUid)) {
               dmCallsMap.set(parsed.channelId, parsed);
-              recordCallObservation(parsed, isLiveEvent);
+              recordCallObservation(parsed, isLiveOrPending);
             }
           }
           dmCallsInitialized = true;
@@ -2176,13 +2184,19 @@ export async function refreshCloudCalls(
   ]);
 
   for (const d of sharedSnap.docs) {
-    const parsed = docToCallSession(d.data());
+    const parsed = docToCallSession(d.data(), {
+      skipStaleCheck: d.metadata.hasPendingWrites,
+      estimatedUpdatedAt: d.get('updatedAt', {serverTimestamps: 'estimate'}),
+    });
     if (parsed && parsed.channelType !== 'dm') {
       result[parsed.channelId] = parsed;
     }
   }
   for (const d of dmSnap.docs) {
-    const parsed = docToCallSession(d.data());
+    const parsed = docToCallSession(d.data(), {
+      skipStaleCheck: d.metadata.hasPendingWrites,
+      estimatedUpdatedAt: d.get('updatedAt', {serverTimestamps: 'estimate'}),
+    });
     if (parsed && parsed.allowedMemberIds?.includes(currentUid)) {
       result[parsed.channelId] = parsed;
     }
@@ -2359,8 +2373,12 @@ export async function leaveCloudCall(params: {
       return;
     }
     const remaining = existing.participants.filter((p) => p.memberId !== params.memberId);
-    if (remaining.length === 0) {
-      // Clean up any lingering signaling docs when call ends
+    const shouldEndCall =
+      remaining.length === 0 || (existing.participants.length >= 2 && remaining.length <= 1);
+    if (shouldEndCall) {
+      // Delete the call document FIRST so both devices end immediately without a lingering doc window
+      await deleteDoc(callRef);
+      // Clean up any lingering signaling docs afterward (best-effort)
       try {
         const sigSnap = await getDocs(
           query(
@@ -2376,7 +2394,6 @@ export async function leaveCloudCall(params: {
       } catch {
         // Ignore non-fatal signal cleanup errors
       }
-      await deleteDoc(callRef);
     } else {
       await updateDoc(callRef, {
         participants: remaining,
