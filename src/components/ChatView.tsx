@@ -1,6 +1,8 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   ArrowLeft,
+  Bell,
+  BellOff,
   Camera,
   Check,
   ChevronDown,
@@ -101,6 +103,8 @@ interface ChatViewProps {
   callCooldownActive?: boolean;
   onStartCall?: (mode: CallMediaMode) => void;
   onOpenActiveCall?: () => void;
+  muteStatus?: {muted: boolean; until: number | 'forever' | null; label: string};
+  onSetChannelMute?: (duration: '1h' | 'forever' | 'unmute') => void;
   onResolveCloudAttachment?: (attachmentId: string) => Promise<string | null>;
 }
 
@@ -132,6 +136,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
   callCooldownActive = false,
   onStartCall,
   onOpenActiveCall,
+  muteStatus,
+  onSetChannelMute,
   onResolveCloudAttachment,
 }) => {
   const {preset, playCue} = useTheme();
@@ -167,11 +173,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [searchResults, setSearchResults] = useState<SearchMessageHit[]>([]);
   const [searching, setSearching] = useState(false);
 
-  // Pinned note banner state
+  // Pinned note banner & mute popover state
   const [pinnedExpanded, setPinnedExpanded] = useState(false);
   const [editingPinned, setEditingPinned] = useState(false);
   const [pinnedDraft, setPinnedDraft] = useState('');
   const [savingPinned, setSavingPinned] = useState(false);
+  const [showMuteMenu, setShowMuteMenu] = useState(false);
+  const muteMenuRef = useRef<HTMLDivElement | null>(null);
 
   const [imeOpen, setImeOpen] = useState(false);
   const [nowTick, setNowTick] = useState(() => Date.now());
@@ -297,6 +305,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   useEffect(() => {
     setTtl(channel.defaultTtlSeconds);
     setShowTimerMenu(false);
+    setShowMuteMenu(false);
     setConfirmDeleteId(null);
     setSelectedMessageId(null);
     setEditingMessage(null);
@@ -1086,6 +1095,15 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   {members.length} family {members.length === 1 ? 'member' : 'members'}
                 </span>
               )}
+              {muteStatus?.muted && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="inline-flex items-center gap-1 text-muted font-medium">
+                    <BellOff className="w-3 h-3 shrink-0" />
+                    <span>{muteStatus.label || 'Muted'}</span>
+                  </span>
+                </>
+              )}
               {channel.defaultTtlSeconds > 0 && (
                 <>
                   <span aria-hidden="true">·</span>
@@ -1146,6 +1164,95 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 <Video className="w-4 h-4" />
               </button>
             </>
+          )}
+
+          {onSetChannelMute && (
+            <div ref={muteMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  playCue('tap');
+                  setShowMuteMenu((prev) => !prev);
+                }}
+                aria-label={muteStatus?.muted ? 'Chat notifications muted' : 'Mute chat notifications'}
+                aria-expanded={showMuteMenu}
+                title={muteStatus?.muted ? muteStatus.label || 'Muted' : 'Mute notifications'}
+                className={`min-h-[44px] min-w-[44px] theme-control flex items-center justify-center transition-colors shrink-0 ${
+                  muteStatus?.muted
+                    ? 'bg-accent-soft text-accent-ink'
+                    : showMuteMenu
+                      ? 'bg-subtle text-ink'
+                      : 'text-muted hover:bg-subtle hover:text-ink'
+                }`}
+              >
+                {muteStatus?.muted ? (
+                  <BellOff className="w-4 h-4" />
+                ) : (
+                  <Bell className="w-4 h-4" />
+                )}
+              </button>
+
+              {showMuteMenu && (
+                <>
+                  <div
+                    className="fixed inset-0 z-40"
+                    onClick={() => setShowMuteMenu(false)}
+                    aria-hidden="true"
+                  />
+                  <div
+                    role="menu"
+                    className="absolute right-0 mt-1.5 w-52 z-50 theme-card bg-surface border border-edge shadow-xl p-1.5 space-y-0.5"
+                  >
+                    <p className="px-2.5 py-1.5 text-[11px] font-medium text-muted border-b border-edge/70">
+                      {muteStatus?.muted
+                        ? muteStatus.label || 'Chat alerts muted'
+                        : 'Chat message alerts'}
+                    </p>
+                    {muteStatus?.muted && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          playCue('tap');
+                          onSetChannelMute('unmute');
+                          setShowMuteMenu(false);
+                        }}
+                        className="w-full min-h-[40px] px-2.5 theme-control text-left text-xs font-semibold text-accent-ink bg-accent-soft/60 hover:bg-accent-soft flex items-center gap-2 transition-colors"
+                      >
+                        <Bell className="w-3.5 h-3.5 shrink-0" />
+                        <span>Unmute alerts</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        playCue('tap');
+                        onSetChannelMute('1h');
+                        setShowMuteMenu(false);
+                      }}
+                      className="w-full min-h-[40px] px-2.5 theme-control text-left text-xs font-medium text-ink hover:bg-subtle flex items-center gap-2 transition-colors"
+                    >
+                      <BellOff className="w-3.5 h-3.5 text-muted shrink-0" />
+                      <span>Mute for 1 hour</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        playCue('tap');
+                        onSetChannelMute('forever');
+                        setShowMuteMenu(false);
+                      }}
+                      className="w-full min-h-[40px] px-2.5 theme-control text-left text-xs font-medium text-ink hover:bg-subtle flex items-center gap-2 transition-colors"
+                    >
+                      <BellOff className="w-3.5 h-3.5 text-muted shrink-0" />
+                      <span>Mute until unmuted</span>
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
           )}
 
           <button

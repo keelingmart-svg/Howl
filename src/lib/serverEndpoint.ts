@@ -27,6 +27,11 @@ export interface DesktopHostBridge {
 
 export interface AndroidNativeBridge {
   notify: (title: string, body: string, channelId: string) => void;
+  notifyWithSound?: (title: string, body: string, channelId: string, sound: boolean) => void;
+  cancelChannelNotifications?: (channelId: string) => void;
+  syncMutedChannels?: (mutedChannelsJson: string) => void;
+  consumePendingMuteActions?: () => string;
+  isAppVisibleToUser?: () => boolean;
   notifyCall?: (title: string, body: string, channelId: string, mode?: string) => void;
   cancelCallNotification?: () => void;
   notifyMissedCall?: (title: string, body: string, channelId: string) => void;
@@ -36,8 +41,11 @@ export interface AndroidNativeBridge {
   stopNativeRingtone?: () => void;
   canDrawOverlays?: () => boolean;
   requestOverlayPermission?: () => void;
+  canUseFullScreenIntent?: () => boolean;
+  requestFullScreenIntentPermission?: () => void;
   isIgnoringBatteryOptimizations?: () => boolean;
   requestIgnoreBatteryOptimizations?: () => void;
+  openAppBatterySettings?: () => void;
   setBackgroundCallService?: (active: boolean) => void;
   bringToFrontForCall?: (channelId: string, mode?: string) => boolean;
   requestNotificationPermission: () => void;

@@ -86,6 +86,7 @@ if (fs.existsSync(manifestPath)) {
     '<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />',
     '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />',
     '<uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />',
+    '<uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />',
     '<uses-permission android:name="android.permission.WAKE_LOCK" />',
     '<uses-permission android:name="android.permission.VIBRATE" />',
     '<uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />',
@@ -103,20 +104,31 @@ if (fs.existsSync(manifestPath)) {
     manifest = manifest.replace('</application>', `        ${receiverDecl}\n    </application>`);
   }
 
+  const bootReceiverDecl = `<receiver android:name=".HowlBootReceiver" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>`;
+  if (!manifest.includes('HowlBootReceiver')) {
+    manifest = manifest.replace('</application>', `        ${bootReceiverDecl}\n    </application>`);
+  }
+
   const bgServiceDecl = `<service
             android:name=".HowlBackgroundService"
             android:exported="false"
+            android:stopWithTask="false"
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Keep family call signaling active while Howl is in background" />
+                android:value="Keep family call and message alerts active while Howl is in background" />
         </service>`;
   if (!manifest.includes('HowlBackgroundService')) {
     manifest = manifest.replace('</application>', `        ${bgServiceDecl}\n    </application>`);
   }
 
   fs.writeFileSync(manifestPath, manifest, 'utf-8');
-  console.log('Updated AndroidManifest.xml with Camera, Microphone, Notifications, Overlay, Background Call Service, CallActionReceiver, adjustNothing, and Home Wi-Fi permissions.');
+  console.log('Updated AndroidManifest.xml with Camera, Microphone, Notifications, Overlay, Boot Recovery, Background Service, CallActionReceiver, adjustNothing, and Home Wi-Fi permissions.');
 }
 
 // 2. Copy Howl howling-wolf PNG icons into Android mipmap launcher folders
@@ -211,6 +223,7 @@ import android.os.Vibrator;
 import android.os.VibratorManager;
 import android.provider.MediaStore;
 import android.provider.Settings;
+import android.service.notification.StatusBarNotification;
 import android.util.Base64;
 import android.view.View;
 import android.view.ViewGroup;
@@ -261,22 +274,31 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 public class MainActivity extends BridgeActivity {
-  static final String CHANNEL_ID = "howl_messages";
+  static final String CHANNEL_ID = "howl_messages_v2";
+  static final String CHANNEL_ID_SILENT = "howl_messages_silent_v2";
   static final String CALL_CHANNEL_ID = "howl_call_alerts_v2";
   static final String EXTRA_CHANNEL_ID = "howl_channel_id";
   static final String EXTRA_CALL_ACTION = "howl_call_action";
   static final String EXTRA_CALL_MODE = "howl_call_mode";
   static final String ACTION_DECLINE_CALL = "com.howl.homemessenger.ACTION_DECLINE_CALL";
+  static final String ACTION_MUTE_CHANNEL_1H = "com.howl.homemessenger.ACTION_MUTE_CHANNEL_1H";
+  static final String ACTION_MUTE_CHANNEL_FOREVER = "com.howl.homemessenger.ACTION_MUTE_CHANNEL_FOREVER";
   static final int CALL_NOTIFICATION_ID = 9001;
   private static final int REQ_POST_NOTIFICATIONS = 1001;
   private static final int REQ_RECORD_AUDIO = 1002;
   private static final int REQ_WEBRTC_MEDIA = 1003;
-  private static final String PREFS_NAME = "howl_native_prefs";
+  static final String PREFS_NAME = "howl_native_prefs";
   private static final String KEY_REQUESTED_NOTIF = "requested_post_notifications_v1";
+  static final String KEY_MUTED_CHANNELS = "howl_muted_channels_json";
+  static final String KEY_BG_SERVICE_ENABLED = "howl_bg_service_enabled_v1";
   private static final long[] RING_VIBRATION_PATTERN = new long[]{0, 400, 300, 400, 1000};
+  private static final long[] MSG_VIBRATION_PATTERN = new long[]{0, 160, 100, 160};
+  private static final long MUTE_ONE_HOUR_MS = 60L * 60L * 1000L;
 
   private static volatile MainActivity activeInstance = null;
   private static volatile String pendingCallActionJson = "";
+  private static final Object muteQueueLock = new Object();
+  private static JSONArray pendingMuteActions = new JSONArray();
 
   private final AtomicInteger notificationIdCounter = new AtomicInteger(100);
   private final ExecutorService httpExecutor = Executors.newFixedThreadPool(4);
@@ -293,6 +315,145 @@ public class MainActivity extends BridgeActivity {
   private volatile boolean isActivityForeground = false;
   private volatile boolean backgroundServiceEnabled = false;
   private PowerManager.WakeLock callWakeLock = null;
+
+  static int channelNotificationBaseId(String channelId) {
+    if (channelId == null || channelId.isEmpty()) return 2000;
+    return 2000 + Math.abs(channelId.hashCode() % 5000);
+  }
+
+  static String channelNotificationTag(String channelId) {
+    return "msg:" + (channelId == null ? "" : channelId.trim());
+  }
+
+  static boolean isChannelMutedInPrefs(Context context, String channelId) {
+    if (context == null || channelId == null || channelId.trim().isEmpty()) return false;
+    try {
+      SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+      String raw = prefs.getString(KEY_MUTED_CHANNELS, "{}");
+      JSONObject obj = new JSONObject(raw == null || raw.isEmpty() ? "{}" : raw);
+      if (!obj.has(channelId)) return false;
+      long until = obj.optLong(channelId, 0L);
+      return until == -1L || until > System.currentTimeMillis();
+    } catch (Throwable ignored) {
+      return false;
+    }
+  }
+
+  static void saveChannelMuteInPrefs(Context context, String channelId, long mutedUntil) {
+    if (context == null || channelId == null || channelId.trim().isEmpty()) return;
+    try {
+      SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+      String raw = prefs.getString(KEY_MUTED_CHANNELS, "{}");
+      JSONObject obj = new JSONObject(raw == null || raw.isEmpty() ? "{}" : raw);
+      if (mutedUntil == 0L) {
+        obj.remove(channelId);
+      } else {
+        obj.put(channelId, mutedUntil);
+      }
+      prefs.edit().putString(KEY_MUTED_CHANNELS, obj.toString()).apply();
+    } catch (Throwable ignored) {}
+  }
+
+  static void cancelChannelNotificationsInternal(Context context, String channelId) {
+    if (context == null || channelId == null || channelId.trim().isEmpty()) return;
+    String tag = channelNotificationTag(channelId);
+    try {
+      NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+      if (nm != null) {
+        nm.cancel(tag, channelNotificationBaseId(channelId));
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+          StatusBarNotification[] active = nm.getActiveNotifications();
+          if (active != null) {
+            for (StatusBarNotification sbn : active) {
+              if (sbn != null && tag.equals(sbn.getTag())) {
+                nm.cancel(sbn.getTag(), sbn.getId());
+              }
+            }
+          }
+        }
+      }
+    } catch (Throwable ignored) {}
+  }
+
+  static void handleMuteFromReceiver(Context context, String channelId, boolean forever) {
+    if (context == null) return;
+    String cleanCh = channelId == null ? "" : channelId.trim();
+    if (cleanCh.isEmpty()) return;
+
+    long mutedUntil = forever ? -1L : (System.currentTimeMillis() + MUTE_ONE_HOUR_MS);
+    saveChannelMuteInPrefs(context, cleanCh, mutedUntil);
+    cancelChannelNotificationsInternal(context, cleanCh);
+
+    try {
+      JSONObject entry = new JSONObject();
+      entry.put("channelId", cleanCh);
+      entry.put("mutedUntil", mutedUntil);
+      synchronized (muteQueueLock) {
+        pendingMuteActions.put(entry);
+      }
+    } catch (Throwable ignored) {}
+
+    final String toastMsg = forever ? "Chat muted" : "Muted for 1 hour";
+    new Handler(Looper.getMainLooper()).post(() -> {
+      try {
+        Toast.makeText(context.getApplicationContext(), toastMsg, Toast.LENGTH_SHORT).show();
+      } catch (Throwable ignored) {}
+    });
+
+    MainActivity instance = activeInstance;
+    if (instance != null && !instance.isFinishing() && !instance.isDestroyed()) {
+      instance.runOnUiThread(() -> {
+        try {
+          if (instance.getBridge() != null && instance.getBridge().getWebView() != null) {
+            instance.getBridge().getWebView().evaluateJavascript(
+                "window.dispatchEvent(new Event('howl:mute-action'));",
+                null
+            );
+          }
+        } catch (Throwable ignored) {}
+      });
+    }
+  }
+
+  static void pulseBackgroundWebView() {
+    MainActivity instance = activeInstance;
+    if (instance == null || instance.isFinishing() || instance.isDestroyed()) return;
+    if (!instance.backgroundServiceEnabled) return;
+    instance.runOnUiThread(() -> {
+      try {
+        if (instance.isFinishing() || instance.isDestroyed() || instance.getBridge() == null) return;
+        WebView webView = instance.getBridge().getWebView();
+        if (webView == null) return;
+        if (!instance.isActivityForeground || instance.isDeviceLockedOrScreenOff()) {
+          webView.onResume();
+          webView.resumeTimers();
+          webView.evaluateJavascript(
+              "window.dispatchEvent(new Event('howl:bg-heartbeat'));",
+              null
+          );
+        }
+      } catch (Throwable ignored) {}
+    });
+  }
+
+  static void notifyNetworkRestored() {
+    MainActivity instance = activeInstance;
+    if (instance == null || instance.isFinishing() || instance.isDestroyed()) return;
+    instance.runOnUiThread(() -> {
+      try {
+        if (instance.isFinishing() || instance.isDestroyed() || instance.getBridge() == null) return;
+        WebView webView = instance.getBridge().getWebView();
+        if (webView != null) {
+          webView.onResume();
+          webView.resumeTimers();
+          webView.evaluateJavascript(
+              "window.dispatchEvent(new Event('howl:bg-network'));",
+              null
+          );
+        }
+      } catch (Throwable ignored) {}
+    });
+  }
 
   static void handleDeclineFromReceiver(Context context, String channelId, String mode) {
     try {
@@ -322,6 +483,10 @@ public class MainActivity extends BridgeActivity {
   public void onCreate(Bundle savedInstanceState) {
     super.onCreate(savedInstanceState);
     activeInstance = this;
+    try {
+      SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+      backgroundServiceEnabled = prefs.getBoolean(KEY_BG_SERVICE_ENABLED, false);
+    } catch (Throwable ignored) {}
     createNotificationChannel();
     requestPostNotificationsOnceIfNeeded();
     captureChannelFromIntent(getIntent());
@@ -340,9 +505,7 @@ public class MainActivity extends BridgeActivity {
       }
       callWakeLock = null;
     } catch (Throwable ignored) {}
-    try {
-      stopService(new Intent(this, HowlBackgroundService.class));
-    } catch (Throwable ignored) {}
+    // Keep HowlBackgroundService alive if signed in; only stop it on explicit Sign Out
     if (activeInstance == this) {
       activeInstance = null;
     }
@@ -634,7 +797,30 @@ public class MainActivity extends BridgeActivity {
             NotificationManager.IMPORTANCE_HIGH
         );
         channel.setDescription("Alerts for incoming private household messages and photos");
+        channel.enableVibration(true);
+        channel.setVibrationPattern(MSG_VIBRATION_PATTERN);
+        channel.enableLights(true);
+        channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+        AudioAttributes msgAudioAttrs = new AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build();
+        Uri msgSoundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+        if (msgSoundUri != null) {
+          channel.setSound(msgSoundUri, msgAudioAttrs);
+        }
         manager.createNotificationChannel(channel);
+
+        NotificationChannel silentChannel = new NotificationChannel(
+            CHANNEL_ID_SILENT,
+            "Howl Silent Messages",
+            NotificationManager.IMPORTANCE_DEFAULT
+        );
+        silentChannel.setDescription("Visual message alerts when Howl alert sound is turned off");
+        silentChannel.setSound(null, null);
+        silentChannel.enableVibration(false);
+        silentChannel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+        manager.createNotificationChannel(silentChannel);
 
         NotificationChannel callChannel = new NotificationChannel(
             CALL_CHANNEL_ID,
@@ -702,7 +888,11 @@ public class MainActivity extends BridgeActivity {
   private void notifyWebOfPendingChannel() {
     boolean hasCh = pendingChannelId != null && !pendingChannelId.isEmpty();
     boolean hasCall = pendingCallActionJson != null && !pendingCallActionJson.isEmpty();
-    if (!hasCh && !hasCall) return;
+    boolean hasMute;
+    synchronized (muteQueueLock) {
+      hasMute = pendingMuteActions.length() > 0;
+    }
+    if (!hasCh && !hasCall && !hasMute) return;
     runOnUiThread(() -> {
       if (getBridge() == null) return;
       WebView webView = getBridge().getWebView();
@@ -716,6 +906,12 @@ public class MainActivity extends BridgeActivity {
         if (hasCall) {
           webView.evaluateJavascript(
               "window.dispatchEvent(new Event('howl:call-action'));",
+              null
+          );
+        }
+        if (hasMute) {
+          webView.evaluateJavascript(
+              "window.dispatchEvent(new Event('howl:mute-action'));",
               null
           );
         }
@@ -1136,6 +1332,42 @@ public class MainActivity extends BridgeActivity {
     }
 
     @JavascriptInterface
+    public boolean isAppVisibleToUser() {
+      return isActivityForeground && !isDeviceLockedOrScreenOff();
+    }
+
+    @JavascriptInterface
+    public void syncMutedChannels(String mutedChannelsJson) {
+      try {
+        String safeJson = (mutedChannelsJson == null || mutedChannelsJson.trim().isEmpty())
+            ? "{}"
+            : mutedChannelsJson.trim();
+        new JSONObject(safeJson);
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .edit()
+            .putString(KEY_MUTED_CHANNELS, safeJson)
+            .apply();
+      } catch (Throwable ignored) {}
+    }
+
+    @JavascriptInterface
+    public String consumePendingMuteActions() {
+      synchronized (muteQueueLock) {
+        if (pendingMuteActions.length() == 0) {
+          return "[]";
+        }
+        String json = pendingMuteActions.toString();
+        pendingMuteActions = new JSONArray();
+        return json;
+      }
+    }
+
+    @JavascriptInterface
+    public void cancelChannelNotifications(String channelId) {
+      cancelChannelNotificationsInternal(MainActivity.this, channelId);
+    }
+
+    @JavascriptInterface
     public boolean canDrawOverlays() {
       return hasOverlayPermissionInternal();
     }
@@ -1155,6 +1387,44 @@ public class MainActivity extends BridgeActivity {
           } catch (Throwable ignored) {}
         });
       }
+    }
+
+    @JavascriptInterface
+    public boolean canUseFullScreenIntent() {
+      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        return true;
+      }
+      try {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        return nm == null || nm.canUseFullScreenIntent();
+      } catch (Throwable ignored) {
+        return true;
+      }
+    }
+
+    @JavascriptInterface
+    public void requestFullScreenIntentPermission() {
+      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return;
+      runOnUiThread(() -> {
+        if (isFinishing() || isDestroyed()) return;
+        try {
+          Intent intent = new Intent(
+              Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
+              Uri.parse("package:" + getPackageName())
+          );
+          intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+          startActivity(intent);
+        } catch (Throwable err) {
+          try {
+            Intent fallback = new Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:" + getPackageName())
+            );
+            fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(fallback);
+          } catch (Throwable ignored) {}
+        }
+      });
     }
 
     @JavascriptInterface
@@ -1186,8 +1456,29 @@ public class MainActivity extends BridgeActivity {
     }
 
     @JavascriptInterface
+    public void openAppBatterySettings() {
+      runOnUiThread(() -> {
+        if (isFinishing() || isDestroyed()) return;
+        try {
+          Intent intent = new Intent(
+              Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+              Uri.parse("package:" + getPackageName())
+          );
+          intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+          startActivity(intent);
+        } catch (Throwable ignored) {}
+      });
+    }
+
+    @JavascriptInterface
     public void setBackgroundCallService(boolean active) {
       backgroundServiceEnabled = active;
+      try {
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_BG_SERVICE_ENABLED, active)
+            .apply();
+      } catch (Throwable ignored) {}
       runOnUiThread(() -> {
         if (isFinishing() || isDestroyed()) return;
         try {
@@ -1739,13 +2030,28 @@ public class MainActivity extends BridgeActivity {
       });
     }
 
-    @JavascriptInterface
-    public void notify(String title, String body, String channelId) {
+    private void postMessageNotification(String title, String body, String channelId, boolean sound) {
       if (isFinishing() || isDestroyed()) return;
       if (!hasNotificationPermission()) return;
       final String safeTitle = (title == null || title.trim().isEmpty()) ? "Howl" : title.trim();
       final String safeBody = (body == null || body.trim().isEmpty()) ? "New family message" : body.trim();
       final String safeChannel = channelId == null ? "" : channelId.trim();
+      if (!safeChannel.isEmpty() && isChannelMutedInPrefs(MainActivity.this, safeChannel)) {
+        return;
+      }
+
+      // Brief partial wake lock so Samsung One UI / Doze delivers the alert cleanly when screen is off
+      try {
+        PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+        if (pm != null && !pm.isInteractive()) {
+          PowerManager.WakeLock msgWake = pm.newWakeLock(
+              PowerManager.PARTIAL_WAKE_LOCK,
+              "Howl:MessageAlertDelivery"
+          );
+          msgWake.setReferenceCounted(false);
+          msgWake.acquire(3000L);
+        }
+      } catch (Throwable ignored) {}
 
       runOnUiThread(() -> {
         if (isFinishing() || isDestroyed()) return;
@@ -1765,21 +2071,66 @@ public class MainActivity extends BridgeActivity {
               pendingFlags
           );
 
-          NotificationCompat.Builder builder = new NotificationCompat.Builder(MainActivity.this, CHANNEL_ID)
+          String notifChannelId = sound ? CHANNEL_ID : CHANNEL_ID_SILENT;
+          NotificationCompat.Builder builder = new NotificationCompat.Builder(MainActivity.this, notifChannelId)
               .setSmallIcon(android.R.drawable.stat_notify_chat)
               .setContentTitle(safeTitle)
               .setContentText(safeBody)
               .setStyle(new NotificationCompat.BigTextStyle().bigText(safeBody))
-              .setPriority(NotificationCompat.PRIORITY_HIGH)
+              .setPriority(sound ? NotificationCompat.PRIORITY_HIGH : NotificationCompat.PRIORITY_DEFAULT)
               .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+              .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+              .setSilent(!sound)
               .setAutoCancel(true)
               .setContentIntent(pendingIntent);
 
-          NotificationManagerCompat.from(MainActivity.this).notify(requestCode, builder.build());
+          if (sound) {
+            builder.setDefaults(NotificationCompat.DEFAULT_SOUND | NotificationCompat.DEFAULT_LIGHTS);
+            builder.setVibrate(MSG_VIBRATION_PATTERN);
+          }
+
+          if (!safeChannel.isEmpty()) {
+            int muteBaseCode = Math.abs(safeChannel.hashCode() % 10000);
+            Intent mute1hIntent = new Intent(MainActivity.this, CallActionReceiver.class);
+            mute1hIntent.setAction(ACTION_MUTE_CHANNEL_1H);
+            mute1hIntent.putExtra(EXTRA_CHANNEL_ID, safeChannel);
+            PendingIntent mute1hPending = PendingIntent.getBroadcast(
+                MainActivity.this,
+                30000 + muteBaseCode,
+                mute1hIntent,
+                pendingFlags
+            );
+
+            Intent muteForeverIntent = new Intent(MainActivity.this, CallActionReceiver.class);
+            muteForeverIntent.setAction(ACTION_MUTE_CHANNEL_FOREVER);
+            muteForeverIntent.putExtra(EXTRA_CHANNEL_ID, safeChannel);
+            PendingIntent muteForeverPending = PendingIntent.getBroadcast(
+                MainActivity.this,
+                40000 + muteBaseCode,
+                muteForeverIntent,
+                pendingFlags
+            );
+
+            builder.addAction(android.R.drawable.ic_lock_silent_mode, "Mute 1h", mute1hPending);
+            builder.addAction(android.R.drawable.ic_lock_silent_mode_off, "Mute", muteForeverPending);
+          }
+
+          String tag = safeChannel.isEmpty() ? null : channelNotificationTag(safeChannel);
+          NotificationManagerCompat.from(MainActivity.this).notify(tag, requestCode, builder.build());
         } catch (Throwable ignored) {
           // Never allow notification posting errors to interrupt chat
         }
       });
+    }
+
+    @JavascriptInterface
+    public void notify(String title, String body, String channelId) {
+      postMessageNotification(title, body, channelId, true);
+    }
+
+    @JavascriptInterface
+    public void notifyWithSound(String title, String body, String channelId, boolean sound) {
+      postMessageNotification(title, body, channelId, sound);
     }
 
     @JavascriptInterface
@@ -2049,20 +2400,58 @@ import android.content.Intent;
 public class CallActionReceiver extends BroadcastReceiver {
   @Override
   public void onReceive(Context context, Intent intent) {
-    if (intent == null) return;
-    if (MainActivity.ACTION_DECLINE_CALL.equals(intent.getAction())) {
+    if (intent == null || intent.getAction() == null) return;
+    String action = intent.getAction();
+    if (MainActivity.ACTION_DECLINE_CALL.equals(action)) {
       String chId = intent.getStringExtra(MainActivity.EXTRA_CHANNEL_ID);
       String mode = intent.getStringExtra(MainActivity.EXTRA_CALL_MODE);
       MainActivity.handleDeclineFromReceiver(context, chId, mode);
+    } else if (MainActivity.ACTION_MUTE_CHANNEL_1H.equals(action)) {
+      String chId = intent.getStringExtra(MainActivity.EXTRA_CHANNEL_ID);
+      MainActivity.handleMuteFromReceiver(context, chId, false);
+    } else if (MainActivity.ACTION_MUTE_CHANNEL_FOREVER.equals(action)) {
+      String chId = intent.getStringExtra(MainActivity.EXTRA_CHANNEL_ID);
+      MainActivity.handleMuteFromReceiver(context, chId, true);
     }
   }
 }
 `;
   fs.writeFileSync(callActionReceiverPath, callActionReceiverJava, 'utf-8');
 
+  const bootReceiverPath = path.join(path.dirname(mainActivityPath), 'HowlBootReceiver.java');
+  const bootReceiverJava = `package com.howl.homemessenger;
+
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import androidx.core.content.ContextCompat;
+
+public class HowlBootReceiver extends BroadcastReceiver {
+  @Override
+  public void onReceive(Context context, Intent intent) {
+    if (context == null || intent == null) return;
+    String action = intent.getAction();
+    if (!Intent.ACTION_BOOT_COMPLETED.equals(action)
+        && !Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
+      return;
+    }
+    try {
+      SharedPreferences prefs = context.getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE);
+      if (prefs.getBoolean(MainActivity.KEY_BG_SERVICE_ENABLED, false)) {
+        Intent serviceIntent = new Intent(context, HowlBackgroundService.class);
+        ContextCompat.startForegroundService(context, serviceIntent);
+      }
+    } catch (Throwable ignored) {}
+  }
+}
+`;
+  fs.writeFileSync(bootReceiverPath, bootReceiverJava, 'utf-8');
+
   const bgServicePath = path.join(path.dirname(mainActivityPath), 'HowlBackgroundService.java');
   const bgServiceJava = `package com.howl.homemessenger;
 
+import android.app.AlarmManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -2070,24 +2459,46 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
+import android.net.ConnectivityManager;
+import android.net.Network;
 import android.net.wifi.WifiManager;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import androidx.core.app.NotificationCompat;
 
 public class HowlBackgroundService extends Service {
-  static final String BG_CHANNEL_ID = "howl_background_service_v1";
+  static final String BG_CHANNEL_ID = "howl_background_service_v2";
   static final int BG_NOTIFICATION_ID = 9002;
+  private static final long HEARTBEAT_INTERVAL_MS = 15000L;
 
   private PowerManager.WakeLock cpuWakeLock = null;
   private WifiManager.WifiLock wifiLock = null;
+  private final Handler keepAliveHandler = new Handler(Looper.getMainLooper());
+  private boolean keepAliveRunning = false;
+  private ConnectivityManager.NetworkCallback networkCallback = null;
+
+  private final Runnable keepAliveRunnable = new Runnable() {
+    @Override
+    public void run() {
+      if (!keepAliveRunning) return;
+      try {
+        MainActivity.pulseBackgroundWebView();
+      } catch (Throwable ignored) {}
+      keepAliveHandler.postDelayed(this, HEARTBEAT_INTERVAL_MS);
+    }
+  };
 
   @Override
   public void onCreate() {
     super.onCreate();
     createSilentChannel();
+    registerNetworkWatcher();
   }
 
   private void createSilentChannel() {
@@ -2097,9 +2508,9 @@ public class HowlBackgroundService extends Service {
         NotificationChannel ch = new NotificationChannel(
             BG_CHANNEL_ID,
             "Howl Background Connection",
-            NotificationManager.IMPORTANCE_MIN
+            NotificationManager.IMPORTANCE_LOW
         );
-        ch.setDescription("Keeps Howl ready to show incoming family calls while running in the background or when the screen is off");
+        ch.setDescription("Keeps Howl ready for family messages and calls while running in the background or when the screen is off");
         ch.setSound(null, null);
         ch.enableVibration(false);
         ch.setShowBadge(false);
@@ -2107,6 +2518,34 @@ public class HowlBackgroundService extends Service {
         manager.createNotificationChannel(ch);
       }
     }
+  }
+
+  private void registerNetworkWatcher() {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return;
+    try {
+      ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+      if (cm == null) return;
+      networkCallback = new ConnectivityManager.NetworkCallback() {
+        @Override
+        public void onAvailable(Network network) {
+          MainActivity.notifyNetworkRestored();
+        }
+      };
+      cm.registerDefaultNetworkCallback(networkCallback);
+    } catch (Throwable ignored) {
+      networkCallback = null;
+    }
+  }
+
+  private void unregisterNetworkWatcher() {
+    if (networkCallback == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return;
+    try {
+      ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+      if (cm != null) {
+        cm.unregisterNetworkCallback(networkCallback);
+      }
+    } catch (Throwable ignored) {}
+    networkCallback = null;
   }
 
   @SuppressWarnings("deprecation")
@@ -2151,6 +2590,18 @@ public class HowlBackgroundService extends Service {
     } catch (Throwable ignored) {}
   }
 
+  private void startKeepAliveLoop() {
+    if (keepAliveRunning) return;
+    keepAliveRunning = true;
+    keepAliveHandler.removeCallbacks(keepAliveRunnable);
+    keepAliveHandler.postDelayed(keepAliveRunnable, HEARTBEAT_INTERVAL_MS);
+  }
+
+  private void stopKeepAliveLoop() {
+    keepAliveRunning = false;
+    keepAliveHandler.removeCallbacks(keepAliveRunnable);
+  }
+
   @Override
   public int onStartCommand(Intent intent, int flags, int startId) {
     try {
@@ -2162,8 +2613,8 @@ public class HowlBackgroundService extends Service {
       Notification notification = new NotificationCompat.Builder(this, BG_CHANNEL_ID)
           .setSmallIcon(android.R.drawable.stat_notify_sync_noanim)
           .setContentTitle("Howl")
-          .setContentText("Ready for family calls")
-          .setPriority(NotificationCompat.PRIORITY_MIN)
+          .setContentText("Ready for family messages & calls")
+          .setPriority(NotificationCompat.PRIORITY_LOW)
           .setCategory(NotificationCompat.CATEGORY_SERVICE)
           .setSilent(true)
           .setOngoing(true)
@@ -2181,7 +2632,9 @@ public class HowlBackgroundService extends Service {
         startForeground(BG_NOTIFICATION_ID, notification);
       }
       acquireBackgroundLocks();
+      startKeepAliveLoop();
     } catch (Throwable err) {
+      stopKeepAliveLoop();
       releaseBackgroundLocks();
       stopSelf();
       return START_NOT_STICKY;
@@ -2190,7 +2643,35 @@ public class HowlBackgroundService extends Service {
   }
 
   @Override
+  public void onTaskRemoved(Intent rootIntent) {
+    super.onTaskRemoved(rootIntent);
+    try {
+      SharedPreferences prefs = getSharedPreferences(MainActivity.PREFS_NAME, MODE_PRIVATE);
+      if (!prefs.getBoolean(MainActivity.KEY_BG_SERVICE_ENABLED, false)) return;
+      Intent restartIntent = new Intent(getApplicationContext(), HowlBackgroundService.class);
+      int pendingFlags = PendingIntent.FLAG_ONE_SHOT | PendingIntent.FLAG_IMMUTABLE;
+      PendingIntent pendingIntent = PendingIntent.getService(
+          getApplicationContext(),
+          9021,
+          restartIntent,
+          pendingFlags
+      );
+      AlarmManager alarmManager = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
+      if (alarmManager != null) {
+        long triggerAt = SystemClock.elapsedRealtime() + 2000L;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+          alarmManager.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pendingIntent);
+        } else {
+          alarmManager.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pendingIntent);
+        }
+      }
+    } catch (Throwable ignored) {}
+  }
+
+  @Override
   public void onDestroy() {
+    stopKeepAliveLoop();
+    unregisterNetworkWatcher();
     releaseBackgroundLocks();
     try {
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -2210,7 +2691,7 @@ public class HowlBackgroundService extends Service {
 `;
   fs.writeFileSync(bgServicePath, bgServiceJava, 'utf-8');
 
-  console.log('Configured MainActivity.java, CallActionReceiver.java, and HowlBackgroundService.java with screen-off/lock-screen call wake, background CPU/Wi-Fi wake locks, direct overlay call takeover, looping ringtone + vibration, and zero-overlap call alerts.');
+  console.log('Configured MainActivity.java, CallActionReceiver.java, HowlBootReceiver.java, and HowlBackgroundService.java with tap-to-mute notifications, screen-off/Samsung background keep-alive, network recovery, boot restore, and zero-overlap call alerts.');
 }
 
 

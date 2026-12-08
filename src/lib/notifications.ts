@@ -8,7 +8,13 @@ export interface NotificationPrefs {
 
 export type NotificationPermissionState = 'granted' | 'prompt' | 'denied' | 'unsupported';
 
+export type ChannelMuteValue = number | 'forever';
+export type MutedChannelsMap = Record<string, ChannelMuteValue>;
+
+export const MUTE_ONE_HOUR_MS = 60 * 60 * 1000;
+
 const PREFS_STORAGE_KEY = 'howl_notification_prefs_v1';
+const MUTED_CHANNELS_STORAGE_KEY = 'howl_muted_channels_v1';
 
 const DEFAULT_PREFS: NotificationPrefs = {
   enabled: true,
@@ -41,6 +47,120 @@ export function saveNotificationPrefs(next: NotificationPrefs): void {
     localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(next));
   } catch {
     // Ignore storage failures
+  }
+}
+
+export function pruneExpiredMutes(
+  raw: MutedChannelsMap,
+  now: number = Date.now(),
+): MutedChannelsMap {
+  const clean: MutedChannelsMap = {};
+  for (const [channelId, value] of Object.entries(raw)) {
+    if (!channelId) continue;
+    if (value === 'forever') {
+      clean[channelId] = 'forever';
+    } else if (typeof value === 'number' && Number.isFinite(value) && value > now) {
+      clean[channelId] = value;
+    }
+  }
+  return clean;
+}
+
+export function syncMutedChannelsToAndroid(map: MutedChannelsMap): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (typeof window.HowlAndroid?.syncMutedChannels === 'function') {
+      const encoded: Record<string, number> = {};
+      const now = Date.now();
+      for (const [channelId, value] of Object.entries(map)) {
+        if (!channelId) continue;
+        if (value === 'forever') {
+          encoded[channelId] = -1;
+        } else if (typeof value === 'number' && Number.isFinite(value) && value > now) {
+          encoded[channelId] = Math.floor(value);
+        }
+      }
+      window.HowlAndroid.syncMutedChannels(JSON.stringify(encoded));
+    }
+  } catch {
+    // Ignore native bridge sync failures
+  }
+}
+
+export function getMutedChannels(now: number = Date.now()): MutedChannelsMap {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(MUTED_CHANNELS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return {};
+    const normalized: MutedChannelsMap = {};
+    for (const [chId, val] of Object.entries(parsed)) {
+      if (val === 'forever' || val === -1) {
+        normalized[chId] = 'forever';
+      } else if (typeof val === 'number' && Number.isFinite(val) && val > now) {
+        normalized[chId] = val;
+      }
+    }
+    return normalized;
+  } catch {
+    return {};
+  }
+}
+
+export function saveMutedChannels(next: MutedChannelsMap): MutedChannelsMap {
+  const clean = pruneExpiredMutes(next);
+  if (typeof window !== 'undefined') {
+    try {
+      localStorage.setItem(MUTED_CHANNELS_STORAGE_KEY, JSON.stringify(clean));
+    } catch {
+      // Ignore storage failures
+    }
+    syncMutedChannelsToAndroid(clean);
+  }
+  return clean;
+}
+
+export function isChannelMuted(
+  channelId: string,
+  map?: MutedChannelsMap,
+  now: number = Date.now(),
+): boolean {
+  if (!channelId) return false;
+  const source = map ?? getMutedChannels(now);
+  const entry = source[channelId];
+  if (entry === 'forever') return true;
+  return typeof entry === 'number' && Number.isFinite(entry) && entry > now;
+}
+
+export function getChannelMuteStatus(
+  channelId: string,
+  map?: MutedChannelsMap,
+  now: number = Date.now(),
+): {muted: boolean; until: ChannelMuteValue | null; label: string} {
+  if (!channelId) return {muted: false, until: null, label: ''};
+  const source = map ?? getMutedChannels(now);
+  const entry = source[channelId];
+  if (entry === 'forever') {
+    return {muted: true, until: 'forever', label: 'Muted'};
+  }
+  if (typeof entry === 'number' && Number.isFinite(entry) && entry > now) {
+    const remainingMin = Math.max(1, Math.ceil((entry - now) / 60_000));
+    return {
+      muted: true,
+      until: entry,
+      label: remainingMin >= 60 ? 'Muted · 1h left' : `Muted · ${remainingMin}m left`,
+    };
+  }
+  return {muted: false, until: null, label: ''};
+}
+
+export function cancelAndroidChannelNotifications(channelId: string): void {
+  if (typeof window === 'undefined' || !channelId) return;
+  try {
+    window.HowlAndroid?.cancelChannelNotifications?.(channelId);
+  } catch {
+    // Ignore native cancel errors
   }
 }
 
@@ -170,9 +290,13 @@ export async function dispatchSystemNotification(options: {
   const {isNativeAndroid, isDesktopApp} = detectNativeRuntime();
 
   // 1. Standalone Android APK native notification bridge
-  if (isNativeAndroid && window.HowlAndroid?.notify) {
+  if (isNativeAndroid && (window.HowlAndroid?.notifyWithSound || window.HowlAndroid?.notify)) {
     try {
-      window.HowlAndroid.notify(title, body, options.channelId);
+      if (typeof window.HowlAndroid?.notifyWithSound === 'function') {
+        window.HowlAndroid.notifyWithSound(title, body, options.channelId, Boolean(options.sound));
+      } else {
+        window.HowlAndroid?.notify?.(title, body, options.channelId);
+      }
       return true;
     } catch {
       return false;
@@ -267,6 +391,42 @@ export function requestAndroidOverlayPermission(): void {
   }
 }
 
+export function isAndroidAppVisibleToUser(): boolean {
+  if (typeof window === 'undefined') return false;
+  const {isNativeAndroid} = detectNativeRuntime();
+  if (isNativeAndroid) {
+    try {
+      if (typeof window.HowlAndroid?.isAppVisibleToUser === 'function') {
+        return Boolean(window.HowlAndroid.isAppVisibleToUser());
+      }
+    } catch {
+      // Fall through to document visibility
+    }
+  }
+  return !document.hidden && document.hasFocus();
+}
+
+export function canAndroidUseFullScreenIntent(): boolean {
+  if (typeof window === 'undefined') return true;
+  try {
+    if (typeof window.HowlAndroid?.canUseFullScreenIntent === 'function') {
+      return Boolean(window.HowlAndroid.canUseFullScreenIntent());
+    }
+  } catch {
+    // Ignore native bridge errors
+  }
+  return true;
+}
+
+export function requestAndroidFullScreenIntentPermission(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.HowlAndroid?.requestFullScreenIntentPermission?.();
+  } catch {
+    // Ignore native bridge errors
+  }
+}
+
 export function isAndroidBatteryUnrestricted(): boolean {
   if (typeof window === 'undefined') return true;
   try {
@@ -283,6 +443,15 @@ export function requestAndroidBatteryUnrestricted(): void {
   if (typeof window === 'undefined') return;
   try {
     window.HowlAndroid?.requestIgnoreBatteryOptimizations?.();
+  } catch {
+    // Ignore native bridge errors
+  }
+}
+
+export function openAndroidAppBatterySettings(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.HowlAndroid?.openAppBatterySettings?.();
   } catch {
     // Ignore native bridge errors
   }

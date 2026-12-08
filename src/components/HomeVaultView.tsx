@@ -1,4 +1,4 @@
-import React, {useRef, useState} from 'react';
+import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {
   Archive,
   Bell,
@@ -26,9 +26,24 @@ import {usePWAInstall} from '../hooks/usePWAInstall';
 import {useTheme} from '../hooks/useTheme';
 import {AVATAR_STYLES, formatBytes, getInitials} from '../lib/api';
 import type {ConnectionMode} from '../lib/connectionMode';
-import type {NotificationPermissionState, NotificationPrefs} from '../lib/notifications';
+import {
+  canAndroidDrawOverlays,
+  canAndroidUseFullScreenIntent,
+  getChannelMuteStatus,
+  isAndroidBatteryUnrestricted,
+  openAndroidAppBatterySettings,
+  requestAndroidBatteryUnrestricted,
+  requestAndroidFullScreenIntentPermission,
+  requestAndroidOverlayPermission,
+} from '../lib/notifications';
+import type {
+  MutedChannelsMap,
+  NotificationPermissionState,
+  NotificationPrefs,
+} from '../lib/notifications';
 import type {
   AvatarTone,
+  Channel,
   Member,
   NetworkInfo,
   StandaloneInstallersInfo,
@@ -52,11 +67,16 @@ interface HomeVaultViewProps {
   householdName: string;
   currentMember: Member;
   members: Member[];
+  channels: Channel[];
   storage: StorageStats;
   network: NetworkInfo | null;
   installers: StandaloneInstallersInfo | null;
   notificationPrefs: NotificationPrefs;
   notificationPermission: NotificationPermissionState;
+  mutedChannels: MutedChannelsMap;
+  muteClockTick: number;
+  onSetChannelMute: (channelId: string, duration: '1h' | 'forever' | 'unmute') => void;
+  onUnmuteAllChannels: () => void;
   onUpdateNotificationPrefs: (next: NotificationPrefs) => void;
   onRequestNotificationPermission: () => Promise<void>;
   onSendTestNotification: () => Promise<void>;
@@ -145,11 +165,16 @@ export const HomeVaultView: React.FC<HomeVaultViewProps> = ({
   householdName,
   currentMember,
   members,
+  channels,
   storage,
   network,
   installers,
   notificationPrefs,
   notificationPermission,
+  mutedChannels,
+  muteClockTick,
+  onSetChannelMute,
+  onUnmuteAllChannels,
   onUpdateNotificationPrefs,
   onRequestNotificationPermission,
   onSendTestNotification,
@@ -176,6 +201,54 @@ export const HomeVaultView: React.FC<HomeVaultViewProps> = ({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [confirmAction, setConfirmAction] = useState<string | null>(null);
   const [testingAlert, setTestingAlert] = useState(false);
+
+  const [androidBgHealth, setAndroidBgHealth] = useState(() => ({
+    overlayOk: canAndroidDrawOverlays(),
+    fullScreenOk: canAndroidUseFullScreenIntent(),
+    batteryOk: isAndroidBatteryUnrestricted(),
+  }));
+
+  useEffect(() => {
+    if (!isNativeAndroid) return;
+    const refresh = () => {
+      setAndroidBgHealth({
+        overlayOk: canAndroidDrawOverlays(),
+        fullScreenOk: canAndroidUseFullScreenIntent(),
+        batteryOk: isAndroidBatteryUnrestricted(),
+      });
+    };
+    refresh();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') refresh();
+    };
+    window.addEventListener('focus', refresh);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('focus', refresh);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [isNativeAndroid]);
+
+  const mutedChannelItems = useMemo(() => {
+    return Object.keys(mutedChannels)
+      .map((chId) => {
+        const status = getChannelMuteStatus(chId, mutedChannels, muteClockTick);
+        if (!status.muted) return null;
+        const ch = channels.find((item) => item.id === chId);
+        let label = ch?.name || chId;
+        if (ch?.type === 'dm') {
+          const partnerId = ch.participantIds?.find((id) => id !== currentMember.id);
+          const partner = members.find((m) => m.id === partnerId);
+          if (partner?.name) label = partner.name;
+        }
+        return {
+          channelId: chId,
+          title: label,
+          statusLabel: status.label || 'Muted',
+        };
+      })
+      .filter((item): item is {channelId: string; title: string; statusLabel: string} => item !== null);
+  }, [channels, currentMember.id, members, muteClockTick, mutedChannels]);
 
   // Inline Edit Profile state
   const [editingSelf, setEditingSelf] = useState(false);
@@ -562,6 +635,149 @@ export const HomeVaultView: React.FC<HomeVaultViewProps> = ({
                     />
                   </button>
                 </div>
+
+                {mutedChannelItems.length > 0 && (
+                  <div className="pt-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs font-semibold text-ink">
+                        Muted Chats ({mutedChannelItems.length})
+                      </p>
+                      {mutedChannelItems.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            playCue('tap');
+                            onUnmuteAllChannels();
+                          }}
+                          className="text-xs font-medium text-accent-ink hover:underline"
+                        >
+                          Unmute All
+                        </button>
+                      )}
+                    </div>
+                    <div className="space-y-1.5">
+                      {mutedChannelItems.map((item) => (
+                        <div
+                          key={item.channelId}
+                          className="px-2.5 py-2 theme-control bg-subtle border border-edge flex items-center justify-between gap-2"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <BellOff className="w-3.5 h-3.5 text-muted shrink-0" />
+                            <div className="min-w-0">
+                              <p className="text-xs font-medium text-ink truncate">{item.title}</p>
+                              <p className="text-[11px] text-muted">{item.statusLabel}</p>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              playCue('tap');
+                              onSetChannelMute(item.channelId, 'unmute');
+                            }}
+                            className="min-h-[34px] px-2.5 theme-control bg-surface border border-edge text-xs font-medium text-ink hover:bg-accent-soft hover:text-accent-ink transition-colors shrink-0"
+                          >
+                            Unmute
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {isNativeAndroid && (
+                  <div className="pt-3 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Smartphone className="w-4 h-4 text-accent-ink shrink-0" />
+                        <p className="text-xs font-semibold text-ink">
+                          Background &amp; Screen-Off Delivery
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          playCue('tap');
+                          openAndroidAppBatterySettings();
+                        }}
+                        className="text-xs font-medium text-accent-ink hover:underline whitespace-nowrap shrink-0"
+                      >
+                        App Settings
+                      </button>
+                    </div>
+
+                    <div className="space-y-1.5 text-xs">
+                      <div className="px-2.5 py-2 theme-control bg-subtle border border-edge flex items-center justify-between gap-2">
+                        <span className="text-ink">Show calls over other apps</span>
+                        {androidBgHealth.overlayOk ? (
+                          <span className="text-[11px] font-semibold text-accent-ink inline-flex items-center gap-1">
+                            <Check className="w-3.5 h-3.5" />
+                            Ready
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              playCue('tap');
+                              requestAndroidOverlayPermission();
+                            }}
+                            className="min-h-[32px] px-2.5 theme-control bg-accent text-on-accent text-[11px] font-semibold hover:bg-accent-hover"
+                          >
+                            Allow
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="px-2.5 py-2 theme-control bg-subtle border border-edge flex items-center justify-between gap-2">
+                        <span className="text-ink">Wake lock screen for calls</span>
+                        {androidBgHealth.fullScreenOk ? (
+                          <span className="text-[11px] font-semibold text-accent-ink inline-flex items-center gap-1">
+                            <Check className="w-3.5 h-3.5" />
+                            Ready
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              playCue('tap');
+                              requestAndroidFullScreenIntentPermission();
+                            }}
+                            className="min-h-[32px] px-2.5 theme-control bg-accent text-on-accent text-[11px] font-semibold hover:bg-accent-hover"
+                          >
+                            Allow
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="px-2.5 py-2 theme-control bg-subtle border border-edge flex items-center justify-between gap-2">
+                        <span className="text-ink">Unrestricted background battery</span>
+                        {androidBgHealth.batteryOk ? (
+                          <span className="text-[11px] font-semibold text-accent-ink inline-flex items-center gap-1">
+                            <Check className="w-3.5 h-3.5" />
+                            Ready
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              playCue('tap');
+                              requestAndroidBatteryUnrestricted();
+                            }}
+                            className="min-h-[32px] px-2.5 theme-control bg-accent text-on-accent text-[11px] font-semibold hover:bg-accent-hover"
+                          >
+                            Allow
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <p className="text-[11px] text-muted leading-relaxed">
+                      Samsung Galaxy tip: Tap <strong className="text-ink">App Settings</strong>{' '}
+                      -&gt; Battery -&gt; <strong className="text-ink">Unrestricted</strong>, and
+                      in Phone Settings -&gt; Battery -&gt; Background usage limits -&gt;{' '}
+                      <strong className="text-ink">Never auto sleeping apps</strong>, add Howl.
+                    </p>
+                  </div>
+                )}
               </div>
             </section>
 
