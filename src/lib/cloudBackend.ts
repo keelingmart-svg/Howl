@@ -627,13 +627,17 @@ export async function createCloudHousehold(params: {
     isSystem: true,
   });
 
-  batch.set(doc(db, 'users', uid), {
-    uid,
-    activeHouseholdId: householdId,
-    displayName: cleanMemberName,
-    tone,
-    updatedAt: nowTs,
-  });
+  batch.set(
+    doc(db, 'users', uid),
+    {
+      uid,
+      activeHouseholdId: householdId,
+      displayName: cleanMemberName,
+      tone,
+      updatedAt: nowTs,
+    },
+    {merge: true},
+  );
 
   try {
     await batch.commit();
@@ -713,13 +717,17 @@ export async function joinCloudHousehold(params: {
         lastSeenAt: nowTs,
         updatedAt: nowTs,
       });
-      batch.set(userRef, {
-        uid,
-        activeHouseholdId: householdId,
-        displayName: cleanMemberName,
-        tone,
-        updatedAt: nowTs,
-      });
+      batch.set(
+        userRef,
+        {
+          uid,
+          activeHouseholdId: householdId,
+          displayName: cleanMemberName,
+          tone,
+          updatedAt: nowTs,
+        },
+        {merge: true},
+      );
       await batch.commit();
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `households/${householdId}/members/${uid}`);
@@ -739,13 +747,17 @@ export async function joinCloudHousehold(params: {
         lastSeenAt: nowTs,
         updatedAt: nowTs,
       });
-      batch.set(userRef, {
-        uid,
-        activeHouseholdId: householdId,
-        displayName: cleanMemberName,
-        tone,
-        updatedAt: nowTs,
-      });
+      batch.set(
+        userRef,
+        {
+          uid,
+          activeHouseholdId: householdId,
+          displayName: cleanMemberName,
+          tone,
+          updatedAt: nowTs,
+        },
+        {merge: true},
+      );
       await batch.commit();
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
@@ -805,13 +817,17 @@ export async function clearSavedCloudHousehold(
   tone: AvatarTone,
 ): Promise<void> {
   try {
-    await setDoc(doc(db, 'users', uid), {
-      uid,
-      activeHouseholdId: '',
-      displayName: (displayName || 'Family Member').slice(0, 32),
-      tone: safeTone(tone),
-      updatedAt: serverTimestamp(),
-    });
+    await setDoc(
+      doc(db, 'users', uid),
+      {
+        uid,
+        activeHouseholdId: '',
+        displayName: (displayName || 'Family Member').slice(0, 32),
+        tone: safeTone(tone),
+        updatedAt: serverTimestamp(),
+      },
+      {merge: true},
+    );
   } catch {
     // Ignore cleanup errors during sign-out
   }
